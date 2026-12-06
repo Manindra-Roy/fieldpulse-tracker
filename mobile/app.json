@@ -2,7 +2,7 @@
   "expo": {
     "name": "JGM FieldForce",
     "slug": "jgm-fieldforce-agent",
-    "version": "1.8.2",
+    "version": "1.9.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -14,7 +14,7 @@
     },
     "android": {
       "package": "in.jgmindustries.fieldforce",
-      "versionCode": 14,
+      "versionCode": 16,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#FFFFFF"
@@ -56,6 +56,9 @@
         }
       ],
       "./plugins/withCleartextTraffic",
+      "./plugins/withReleaseSigning",
+      "./plugins/withKotlinVersion",
+      "./plugins/withSlimReleaseApk",
       "expo-asset",
       [
         "expo-font",

@@ -31,3 +31,5 @@ server/firebase-service-account.json
 *.p12
 *.jks
 *.keystore
+mobile/release-signing.properties
+mobile/google-services.json
