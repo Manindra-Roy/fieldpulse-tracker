@@ -13,7 +13,12 @@ const { Server: SocketIOServer } = require('socket.io');
 
 const { connectDB } = require('./config/db');
 const { initFirebase } = require('./config/firebase');
-const { isCloudinaryConfigured } = require('./config/cloudinary');
+const {
+  isCloudinaryConfigured,
+  cleanupExpiredVoiceClips,
+  startVoiceCleanupScheduler,
+  stopVoiceCleanupScheduler,
+} = require('./config/cloudinary');
 const { telemetryEngine } = require('./services/telemetryEngine');
 const { isRealOtpProviderConfigured } = require('./services/otpService');
 const { attachSocketHandlers } = require('./sockets/socketHandler');
@@ -264,6 +269,16 @@ app.get('/api/health/details', authenticate, authorize('admin'), (req, res) => {
   });
 });
 
+// Admin-only on-demand Cloudinary voice cleanup trigger
+app.post('/api/health/cleanup-voice', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const result = await cleanupExpiredVoiceClips();
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // Signed Android APK Distribution Endpoint (GET /download) per AGENTS.md Rule 5
 app.get('/download', downloadLimiter, (req, res) => {
   const externalApkUrl = (process.env.APK_DOWNLOAD_URL || '').trim();
@@ -368,6 +383,7 @@ async function gracefulShutdown(signal) {
   }, 10000).unref();
 
   telemetryEngine.stopFlushLoop();
+  stopVoiceCleanupScheduler();
 
   // Stop accepting new HTTP & Socket.io traffic without letting keep-alive sockets starve telemetry flush
   if (typeof server.closeIdleConnections === 'function') {
@@ -424,6 +440,7 @@ async function start() {
     initFirebase();
     await telemetryEngine.hydrateFromDB();
     telemetryEngine.startFlushLoop();
+    startVoiceCleanupScheduler();
 
     server.listen(PORT, () => {
       console.log(

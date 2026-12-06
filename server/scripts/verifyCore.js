@@ -6,6 +6,7 @@ const { telemetryEngine } = require('../src/services/telemetryEngine');
 const { computeRoadSnappedKm } = require('../src/services/osrmService');
 const { signToken, verifyToken, validateJwtSecretOnBoot } = require('../src/middleware/auth');
 const { verifyImageBuffer, verifyAudioBuffer } = require('../src/middleware/upload');
+const { cleanupExpiredVoiceClips } = require('../src/config/cloudinary');
 const {
   createAndSendOtp,
   verifyOtpCode,
@@ -489,7 +490,54 @@ async function runTests() {
   assert.strictEqual(verifyAudioBuffer(validMp4).ok, true, 'Valid MP4/M4A must pass magic-byte check');
   console.log('[PASS] 17. Upload magic-byte validation');
 
-  console.log('=== ALL 17 CORE & SECURITY VERIFICATION TESTS PASSED ===');
+  // 18. Cloudinary automatic voice clip cleanup (deletes only expired clips, preserves recent ones)
+  const deletedBatches = [];
+  const oldIso = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+  const freshIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const mockCloudApi = {
+    async resources({ prefix }) {
+      if (prefix === 'jgm_fieldforce/voice/') {
+        return {
+          resources: [
+            { public_id: 'jgm_fieldforce/voice/old_clip_1', created_at: oldIso },
+            { public_id: 'jgm_fieldforce/voice/fresh_clip_2', created_at: freshIso },
+          ],
+        };
+      }
+      return {
+        resources: [
+          { public_id: 'jgm_fieldforce/voice-broadcasts/old_bc_1', created_at: oldIso },
+        ],
+      };
+    },
+    async delete_resources(ids, opts) {
+      deletedBatches.push({ ids, opts });
+      return { deleted: {} };
+    },
+  };
+  let dbCleared = 0;
+  const mockMsgModel = {
+    async updateMany() {
+      dbCleared = 2;
+      return { modifiedCount: 2 };
+    },
+  };
+  const cleanupRes = await cleanupExpiredVoiceClips({
+    retentionDays: 30,
+    apiOverride: mockCloudApi,
+    MessageModel: mockMsgModel,
+  });
+  assert.strictEqual(cleanupRes.deletedCount, 2, 'Must delete exactly the 2 expired voice clips');
+  assert.strictEqual(cleanupRes.expiredMessages, 2);
+  assert.strictEqual(dbCleared, 2);
+  const allDeletedIds = deletedBatches.flatMap((b) => b.ids);
+  assert(allDeletedIds.includes('jgm_fieldforce/voice/old_clip_1'));
+  assert(allDeletedIds.includes('jgm_fieldforce/voice-broadcasts/old_bc_1'));
+  assert(!allDeletedIds.includes('jgm_fieldforce/voice/fresh_clip_2'), 'Must NOT delete recent voice clips');
+  assert.strictEqual(deletedBatches[0].opts.resource_type, 'video');
+  console.log('[PASS] 18. Cloudinary automatic voice clip cleanup');
+
+  console.log('=== ALL 18 CORE & SECURITY VERIFICATION TESTS PASSED ===');
 }
 
 runTests().catch((err) => {

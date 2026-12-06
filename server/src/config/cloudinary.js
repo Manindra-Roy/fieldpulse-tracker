@@ -1,5 +1,14 @@
 const { v2: cloudinary } = require('cloudinary');
 
+const VOICE_CLEANUP_FOLDERS = ['jgm_fieldforce/voice', 'jgm_fieldforce/voice-broadcasts'];
+const DEFAULT_VOICE_RETENTION_DAYS = 30;
+const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // Once per day
+const INITIAL_CLEANUP_DELAY_MS = 2 * 60 * 1000; // Wait 2 min after boot
+
+let voiceCleanupStartupTimer = null;
+let voiceCleanupIntervalTimer = null;
+let isCleaningVoice = false;
+
 const isCloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_CLOUD_NAME &&
     process.env.CLOUDINARY_API_KEY &&
@@ -169,6 +178,126 @@ async function destroyCloudinaryAssetByUrl(url) {
   }
 }
 
+function getVoiceRetentionDays() {
+  const parsed = Number(process.env.VOICE_RETENTION_DAYS);
+  if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 365) {
+    return Math.floor(parsed);
+  }
+  return DEFAULT_VOICE_RETENTION_DAYS;
+}
+
+/**
+ * Deletes Cloudinary voice clips (1-to-1 voice notes and team broadcasts) older than
+ * VOICE_RETENTION_DAYS (default: 30 days) and clears stale audioUrl links in MongoDB.
+ */
+async function cleanupExpiredVoiceClips({ retentionDays = getVoiceRetentionDays(), apiOverride = null, MessageModel = null } = {}) {
+  const api = apiOverride || cloudinary.api;
+  if (!apiOverride && !isCloudinaryConfigured) {
+    return { skipped: true, reason: 'cloudinary_not_configured', deletedCount: 0, expiredMessages: 0 };
+  }
+  if (isCleaningVoice) {
+    return { skipped: true, reason: 'already_running', deletedCount: 0, expiredMessages: 0 };
+  }
+
+  isCleaningVoice = true;
+  const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  let deletedCount = 0;
+  let scannedCount = 0;
+
+  try {
+    for (const folder of VOICE_CLEANUP_FOLDERS) {
+      let nextCursor = undefined;
+      let pages = 0;
+      const toDelete = [];
+
+      // Cap pagination to 25 pages (2,500 assets/folder/run) to stay within Cloudinary Admin API hourly quota
+      do {
+        const res = await api.resources({
+          type: 'upload',
+          resource_type: 'video',
+          prefix: `${folder}/`,
+          max_results: 100,
+          ...(nextCursor ? { next_cursor: nextCursor } : {}),
+        });
+
+        const items = Array.isArray(res?.resources) ? res.resources : [];
+        scannedCount += items.length;
+        for (const item of items) {
+          const createdMs = new Date(item.created_at).getTime();
+          if (item.public_id && Number.isFinite(createdMs) && createdMs < cutoffMs) {
+            toDelete.push(item.public_id);
+          }
+        }
+        nextCursor = res?.next_cursor || undefined;
+        pages += 1;
+      } while (nextCursor && pages < 25);
+
+      for (let i = 0; i < toDelete.length; i += 100) {
+        const batch = toDelete.slice(i, i + 100);
+        await api.delete_resources(batch, { resource_type: 'video', type: 'upload' });
+        deletedCount += batch.length;
+      }
+    }
+
+    let expiredMessages = 0;
+    try {
+      const Message = MessageModel || require('../models/Message');
+      const cutoffDate = new Date(cutoffMs);
+      const updateRes = await Message.updateMany(
+        { type: 'voice', createdAt: { $lt: cutoffDate }, audioUrl: { $ne: null } },
+        { $set: { audioUrl: null, text: 'Voice message expired' } }
+      );
+      expiredMessages = updateRes?.modifiedCount || 0;
+    } catch (dbErr) {
+      if (!MessageModel) {
+        console.warn('[Cloudinary] MongoDB voice link cleanup skipped:', dbErr.message);
+      }
+    }
+
+    if (deletedCount > 0 || expiredMessages > 0) {
+      console.log(
+        `[Cloudinary] Voice cleanup complete (>${retentionDays}d): deleted ${deletedCount} clips, updated ${expiredMessages} messages`
+      );
+    }
+
+    return { skipped: false, retentionDays, scannedCount, deletedCount, expiredMessages };
+  } catch (err) {
+    console.warn('[Cloudinary] Scheduled voice cleanup failed:', err.message);
+    return { skipped: false, error: err.message, deletedCount, expiredMessages: 0 };
+  } finally {
+    isCleaningVoice = false;
+  }
+}
+
+function startVoiceCleanupScheduler() {
+  if (!isCloudinaryConfigured) return;
+  stopVoiceCleanupScheduler();
+
+  const days = getVoiceRetentionDays();
+  console.log(`[Cloudinary] Automatic voice cleanup scheduled daily (retention: ${days} days)`);
+
+  voiceCleanupStartupTimer = setTimeout(() => {
+    cleanupExpiredVoiceClips().catch(() => {});
+  }, INITIAL_CLEANUP_DELAY_MS);
+  if (voiceCleanupStartupTimer.unref) voiceCleanupStartupTimer.unref();
+
+  voiceCleanupIntervalTimer = setInterval(() => {
+    cleanupExpiredVoiceClips().catch(() => {});
+  }, CLEANUP_INTERVAL_MS);
+  if (voiceCleanupIntervalTimer.unref) voiceCleanupIntervalTimer.unref();
+}
+
+function stopVoiceCleanupScheduler() {
+  if (voiceCleanupStartupTimer) {
+    clearTimeout(voiceCleanupStartupTimer);
+    voiceCleanupStartupTimer = null;
+  }
+  if (voiceCleanupIntervalTimer) {
+    clearInterval(voiceCleanupIntervalTimer);
+    voiceCleanupIntervalTimer = null;
+  }
+}
+
 module.exports = {
   cloudinary,
   isCloudinaryConfigured,
@@ -176,4 +305,7 @@ module.exports = {
   uploadAvatarPhoto,
   uploadVoiceClip,
   destroyCloudinaryAssetByUrl,
+  cleanupExpiredVoiceClips,
+  startVoiceCleanupScheduler,
+  stopVoiceCleanupScheduler,
 };
