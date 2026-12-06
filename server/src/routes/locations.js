@@ -6,6 +6,7 @@ const DailySummary = require('../models/DailySummary');
 const DispatchedPin = require('../models/DispatchedPin');
 const { authenticate, authorize } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
+const { isUserOnline, getUserOnlineLastSeen } = require('../sockets/socketHandler');
 const { getISTDateString } = require('../utils/istDate');
 
 const router = express.Router();
@@ -83,14 +84,28 @@ router.get('/live', authenticate, authorize('admin', 'guider'), async (req, res,
 
     const combined = teamAgents.map((agent) => {
       const id = agent._id.toString();
+      const socketOnline = isUserOnline(id);
       if (liveMap.has(id)) {
         return {
           ...liveMap.get(id),
+          online: socketOnline,
           avatarUrl: agent.avatarUrl || liveMap.get(id).avatarUrl || '',
           role: agent.role || liveMap.get(id).role || 'agent',
         };
       }
       const s = summaryByAgent.get(id);
+      const isWebOnlineGuider = agent.role === 'guider' && socketOnline;
+      const derivedStatus = isWebOnlineGuider
+        ? 'online'
+        : s?.punchOut?.time
+          ? 'punched_out'
+          : 'offline';
+      const derivedLastSeen =
+        (isWebOnlineGuider ? getUserOnlineLastSeen(id) : null) ||
+        s?.punchOut?.time ||
+        (s?.lastValidPoint?.timestamp ? new Date(s.lastValidPoint.timestamp).toISOString() : null) ||
+        getUserOnlineLastSeen(id);
+
       return {
         agentId: id,
         role: agent.role || 'agent',
@@ -113,8 +128,9 @@ router.get('/live', authenticate, authorize('admin', 'guider'), async (req, res,
         visitsCompleted: s?.visitsCompleted || 0,
         punchInTime: s?.punchIn?.time || null,
         punchOutTime: s?.punchOut?.time || null,
-        lastSeen: s?.punchOut?.time || (s?.lastValidPoint?.timestamp ? new Date(s.lastValidPoint.timestamp).toISOString() : null),
-        status: s?.punchOut?.time ? 'punched_out' : 'offline',
+        lastSeen: derivedLastSeen,
+        status: derivedStatus,
+        online: socketOnline,
         geofenceBreaches: s?.geofenceBreaches || 0,
         breachedGeofenceIds: [],
         punchedIn: false,

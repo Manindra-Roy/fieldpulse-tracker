@@ -263,13 +263,38 @@ export default function DashboardPage() {
       });
     };
 
+    const handlePresenceChanged = (payload) => {
+      if (!payload?.agentId) return;
+      setAgents((prev) =>
+        prev.map((a) => {
+          if (a.agentId !== payload.agentId) return a;
+          const isOnline = Boolean(payload.online);
+          const nextStatus = a.punchedIn
+            ? a.status
+            : a.role === 'guider'
+              ? isOnline
+                ? 'online'
+                : a.punchOutTime
+                  ? 'punched_out'
+                  : 'offline'
+              : a.status;
+          return {
+            ...a,
+            online: isOnline,
+            status: nextStatus,
+            lastSeen: payload.lastSeen || a.lastSeen,
+          };
+        })
+      );
+    };
+
     const handlePunchedOut = (payload) => {
       setAgents((prev) =>
         prev.map((a) =>
           a.agentId === payload.agentId
             ? {
                 ...a,
-                status: 'punched_out',
+                status: a.role === 'guider' && a.online ? 'online' : 'punched_out',
                 punchedIn: false,
                 speedKmh: 0,
                 breachedGeofenceIds: [],
@@ -380,6 +405,7 @@ export default function DashboardPage() {
     socket.on('guider:agent_moved', mergeAgentUpdate);
     socket.on('guider:agent_punched_in', mergeAgentUpdate);
     socket.on('guider:agent_punched_out', handlePunchedOut);
+    socket.on('guider:presence_changed', handlePresenceChanged);
     socket.on('guider:geofence_breach', handleAlert);
     socket.on('guider:geofence_recovered', handleAlert);
     socket.on('guider:pin_updated', handlePinUpdated);
@@ -402,6 +428,7 @@ export default function DashboardPage() {
       socket.off('guider:agent_moved', mergeAgentUpdate);
       socket.off('guider:agent_punched_in', mergeAgentUpdate);
       socket.off('guider:agent_punched_out', handlePunchedOut);
+      socket.off('guider:presence_changed', handlePresenceChanged);
       socket.off('guider:geofence_breach', handleAlert);
       socket.off('guider:geofence_recovered', handleAlert);
       socket.off('guider:pin_updated', handlePinUpdated);

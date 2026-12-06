@@ -6,6 +6,63 @@ const voiceRooms = require('../services/voiceRooms');
 
 const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice-candidate']);
 
+// Real-time Socket.io presence: Map<userId, { count: number, lastSeen: string }>
+const onlineUserSockets = new Map();
+// Last known socket disconnect/activity timestamp: Map<userId, string>
+const lastOnlineSeen = new Map();
+
+function isUserOnline(userId) {
+  if (!userId) return false;
+  const entry = onlineUserSockets.get(userId.toString());
+  return Boolean(entry && entry.count > 0);
+}
+
+function getUserOnlineLastSeen(userId) {
+  if (!userId) return null;
+  const key = userId.toString();
+  return onlineUserSockets.get(key)?.lastSeen || lastOnlineSeen.get(key) || null;
+}
+
+function markSocketConnected(io, actor) {
+  if (!actor?.id) return;
+  const key = actor.id.toString();
+  const nowIso = new Date().toISOString();
+  const prev = onlineUserSockets.get(key);
+  const nextCount = (prev?.count || 0) + 1;
+  onlineUserSockets.set(key, { count: nextCount, lastSeen: nowIso });
+  lastOnlineSeen.set(key, nowIso);
+
+  if (nextCount === 1 && (actor.role === 'guider' || actor.role === 'agent')) {
+    const payload = { agentId: key, role: actor.role, online: true, lastSeen: nowIso };
+    io.to('admins').emit('guider:presence_changed', payload);
+    if (actor.role === 'agent' && actor.guiderId) {
+      io.to(`guider_${actor.guiderId}`).emit('guider:presence_changed', payload);
+    }
+  }
+}
+
+function markSocketDisconnected(io, actor) {
+  if (!actor?.id) return;
+  const key = actor.id.toString();
+  const prev = onlineUserSockets.get(key);
+  if (!prev) return;
+  const nextCount = Math.max(0, prev.count - 1);
+  const nowIso = new Date().toISOString();
+  lastOnlineSeen.set(key, nowIso);
+  if (nextCount === 0) {
+    onlineUserSockets.delete(key);
+    if (actor.role === 'guider' || actor.role === 'agent') {
+      const payload = { agentId: key, role: actor.role, online: false, lastSeen: nowIso };
+      io.to('admins').emit('guider:presence_changed', payload);
+      if (actor.role === 'agent' && actor.guiderId) {
+        io.to(`guider_${actor.guiderId}`).emit('guider:presence_changed', payload);
+      }
+    }
+  } else {
+    onlineUserSockets.set(key, { count: nextCount, lastSeen: nowIso });
+  }
+}
+
 function buildChatRoomId(userA, userB) {
   return [userA.toString(), userB.toString()].sort().join('_');
 }
@@ -153,6 +210,7 @@ function attachSocketHandlers(io) {
     }
 
     console.log(`[Socket.io] Connected ${initial.role} ${initial.name} (${initial.id})`);
+    markSocketConnected(io, initial);
 
     // Send immediate snapshot of active agents for guiders/admins
     if (initial.role === 'admin' || initial.role === 'guider') {
@@ -409,6 +467,7 @@ function attachSocketHandlers(io) {
     socket.on('disconnect', (reason) => {
       const actor = getActor();
       leaveCurrentVoiceRoom();
+      markSocketDisconnected(io, actor);
       if (activeTalkTarget) {
         emitTalkState(activeTalkTarget, false);
         activeTalkTarget = null;
@@ -423,4 +482,6 @@ module.exports = {
   buildChatRoomId,
   canSignalPeer,
   evictSocketFromVoiceRoom,
+  isUserOnline,
+  getUserOnlineLastSeen,
 };

@@ -114,7 +114,7 @@ export default function AgentCards({
       ) {
         return false;
       }
-      if (statusFilter === 'active') return ag.status === 'active';
+      if (statusFilter === 'active') return ag.status === 'active' || ag.status === 'online';
       if (statusFilter === 'idle') return ag.status === 'idle';
       if (statusFilter === 'offline') return ag.status === 'offline' || ag.status === 'punched_out';
       if (statusFilter === 'breached') return (ag.breachedGeofenceIds || []).length > 0;
@@ -125,7 +125,7 @@ export default function AgentCards({
   const counts = useMemo(() => {
     const c = { all: roleFiltered.length, active: 0, idle: 0, offline: 0, breached: 0 };
     for (const a of roleFiltered) {
-      if (a.status === 'active') c.active += 1;
+      if (a.status === 'active' || a.status === 'online') c.active += 1;
       else if (a.status === 'idle') c.idle += 1;
       else c.offline += 1;
       if ((a.breachedGeofenceIds || []).length > 0) c.breached += 1;
@@ -294,7 +294,7 @@ export default function AgentCards({
                         className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-white ${
                           isBreached
                             ? 'bg-red-500 animate-pulse'
-                            : ag.status === 'active'
+                            : ag.status === 'active' || ag.status === 'online'
                               ? 'bg-[#16A34A]'
                               : ag.status === 'idle'
                                 ? 'bg-amber-400'
@@ -329,7 +329,7 @@ export default function AgentCards({
                   </div>
                   <span
                     className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                      ag.status === 'active'
+                      ag.status === 'active' || ag.status === 'online'
                         ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
                         : ag.status === 'idle'
                           ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200/80'
