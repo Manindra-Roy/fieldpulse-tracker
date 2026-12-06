@@ -1,0 +1,1090 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  FlatList,
+  Image,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { Ionicons } from '@expo/vector-icons';
+import { useAuth } from '../context/AuthContext';
+import { useLiveVoice } from '../context/LiveVoiceContext';
+import LiveVoiceChannelsView from '../components/LiveVoiceChannelsView';
+import { SlidingSegment, triggerSmoothLayout } from '../components/SmoothUI';
+import { apiRequest } from '../services/api';
+import { getMobileSocket } from '../services/socket';
+import {
+  formatVoiceDuration,
+  playMobileVoiceUrl,
+  startMobileVoiceRecording,
+  stopMobileVoicePlayback,
+  uploadMobileVoiceMessage,
+} from '../services/voiceService';
+import { formatTimeIST } from '../utils/formatters';
+import { COLORS, RADIUS, getInitials } from '../theme/tokens';
+
+const WAVE_HEIGHTS = [7, 13, 18, 11, 20, 15, 9, 19, 14, 17, 10, 16, 12, 18, 11, 8];
+
+export default function ChatScreen({ route }) {
+  const {
+    user,
+    subscribeChatEvents,
+    walkieAutoPlay,
+    setWalkieAutoPlay,
+    activeSpeaker,
+  } = useAuth();
+  const { totalOnlineInVoice, voiceState } = useLiveVoice();
+  const insets = useSafeAreaInsets();
+  const topInset = Math.max(insets.top, 24);
+  const bottomDockClearance = Math.max(insets.bottom, 10) + 74;
+  const [commMode, setCommMode] = useState('chat'); // 'chat' | 'voice'
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener('keyboardDidShow', () => setKeyboardOpen(true));
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (route?.params?.tab === 'voice') {
+      setCommMode('voice');
+    }
+  }, [route?.params?.tab, route?.params?.ts]);
+
+  const isGuider = user?.role === 'guider';
+  const [guiderPeers, setGuiderPeers] = useState([]);
+  const [selectedPeer, setSelectedPeer] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+
+  // Voice recording & playback state
+  const [recording, setRecording] = useState(false);
+  const [sendingVoice, setSendingVoice] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [voiceError, setVoiceError] = useState('');
+  const [playingId, setPlayingId] = useState(null);
+  const [playProgress, setPlayProgress] = useState(0);
+
+  const listRef = useRef(null);
+  const recorderRef = useRef(null);
+  const timerRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const isStartingVoiceRef = useRef(false);
+  const isSendingVoiceRef = useRef(false);
+  const talkingPeerRef = useRef(null);
+
+  const defaultContact = isGuider ? user?.adminContact : user?.guider;
+  const activePeer = isGuider && selectedPeer ? selectedPeer : defaultContact;
+  const guiderId = activePeer?.id || (!isGuider ? user?.guiderId : null);
+  const guiderName = activePeer?.name || (isGuider ? 'Operations Admin' : 'Your Guider');
+
+  // For Guiders on mobile, load Admin contact + assigned team agents so they can chat with anyone on their line
+  const loadGuiderContacts = useCallback(async () => {
+    if (!isGuider) return;
+    try {
+      const [usersRes, threadsRes] = await Promise.all([
+        apiRequest('/api/users').catch(() => ({ users: [] })),
+        apiRequest('/api/messages/threads').catch(() => ({ threads: [] })),
+      ]);
+      const list = [];
+      if (user?.adminContact?.id) {
+        list.push({
+          id: user.adminContact.id,
+          name: user.adminContact.name,
+          avatarUrl: user.adminContact.avatarUrl || '',
+          role: 'admin',
+        });
+      }
+      for (const u of usersRes?.users || []) {
+        if (u.id && u.id !== user.id && !list.some((x) => x.id === u.id)) {
+          list.push({ id: u.id, name: u.name, avatarUrl: u.avatarUrl || '', role: u.role });
+        }
+      }
+      for (const t of threadsRes?.threads || []) {
+        if (t?.peerId && t.peer?.name && !list.some((x) => x.id === t.peerId)) {
+          list.push({
+            id: t.peerId,
+            name: t.peer.name,
+            avatarUrl: t.peer.avatarUrl || '',
+            role: t.peer.role || 'agent',
+          });
+        }
+      }
+      if (isMountedRef.current) {
+        setGuiderPeers(list);
+        setSelectedPeer((cur) => cur || list[0] || null);
+      }
+    } catch {
+      // ignore
+    }
+  }, [isGuider, user?.adminContact, user?.id]);
+
+  const loadMessages = useCallback(async () => {
+    if (!guiderId) return;
+    try {
+      const data = await apiRequest(`/api/messages/${guiderId}`);
+      if (isMountedRef.current) {
+        setMessages(data.messages || []);
+      }
+    } catch (err) {
+      console.warn('[Chat] Failed to load messages:', err.message);
+    }
+  }, [guiderId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadGuiderContacts();
+      loadMessages();
+      return () => {
+        // Cancel any active voice recording if user leaves the Radio tab
+        if (timerRef.current) clearInterval(timerRef.current);
+        timerRef.current = null;
+        if (recorderRef.current) {
+          recorderRef.current.cancel();
+          recorderRef.current = null;
+        }
+        if (talkingPeerRef.current) {
+          getMobileSocket()?.emit('voice:talking_stop', { peerId: talkingPeerRef.current });
+          talkingPeerRef.current = null;
+        }
+        setRecording(false);
+        setElapsedSec(0);
+      };
+    }, [loadGuiderContacts, loadMessages])
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopMobileVoicePlayback().catch(() => {});
+      if (timerRef.current) clearInterval(timerRef.current);
+      timerRef.current = null;
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
+      if (talkingPeerRef.current) {
+        getMobileSocket()?.emit('voice:talking_stop', { peerId: talkingPeerRef.current });
+        talkingPeerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!guiderId) return undefined;
+    return subscribeChatEvents((msg) => {
+      if (!msg) return;
+      const belongsHere =
+        msg.senderId === guiderId ||
+        msg.recipientId === guiderId ||
+        (msg.isBroadcast && msg.recipientId === user?.id);
+
+      if (belongsHere) {
+        setMessages((prev) => {
+          if (prev.some((m) => m._id === msg._id)) return prev;
+          return [...prev, msg];
+        });
+      }
+    });
+  }, [subscribeChatEvents, guiderId, user?.id]);
+
+  async function handleSend() {
+    const trimmed = text.trim();
+    if (!trimmed || !guiderId || sending) return;
+    setSending(true);
+    setVoiceError('');
+    try {
+      const res = await apiRequest('/api/messages', {
+        method: 'POST',
+        body: { recipientId: guiderId, text: trimmed },
+      });
+      setMessages((prev) => {
+        if (prev.some((m) => m._id === res.message._id)) return prev;
+        return [...prev, res.message];
+      });
+      setText('');
+    } catch (err) {
+      if (isMountedRef.current) {
+        setVoiceError(err.message || 'Failed to send message');
+      }
+    } finally {
+      if (isMountedRef.current) setSending(false);
+    }
+  }
+
+  async function handleStartVoice() {
+    if (!guiderId || recording || sendingVoice || isStartingVoiceRef.current || isSendingVoiceRef.current) {
+      return;
+    }
+    isStartingVoiceRef.current = true;
+    setVoiceError('');
+    try {
+      const rec = await startMobileVoiceRecording();
+      if (!isMountedRef.current) {
+        await rec.cancel();
+        return;
+      }
+      recorderRef.current = rec;
+      talkingPeerRef.current = guiderId;
+      setRecording(true);
+      setElapsedSec(0);
+      getMobileSocket()?.emit('voice:talking_start', { peerId: guiderId });
+
+      timerRef.current = setInterval(() => {
+        setElapsedSec((prev) => prev + 1);
+      }, 1000);
+    } catch (err) {
+      if (isMountedRef.current) {
+        setVoiceError(err.message || 'Microphone error');
+      }
+    } finally {
+      isStartingVoiceRef.current = false;
+    }
+  }
+
+  async function handleCancelVoice() {
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = null;
+    const rec = recorderRef.current;
+    recorderRef.current = null;
+    if (rec) {
+      await rec.cancel();
+    }
+    if (talkingPeerRef.current) {
+      getMobileSocket()?.emit('voice:talking_stop', { peerId: talkingPeerRef.current });
+      talkingPeerRef.current = null;
+    }
+    setRecording(false);
+    setElapsedSec(0);
+  }
+
+  async function handleStopAndSendVoice() {
+    const rec = recorderRef.current;
+    if (!rec || !guiderId || isSendingVoiceRef.current) return;
+    recorderRef.current = null;
+    isSendingVoiceRef.current = true;
+
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = null;
+    if (talkingPeerRef.current) {
+      getMobileSocket()?.emit('voice:talking_stop', { peerId: talkingPeerRef.current });
+      talkingPeerRef.current = null;
+    }
+
+    setRecording(false);
+    setSendingVoice(true);
+    setVoiceError('');
+
+    try {
+      const recorded = await rec.stop();
+      if (!recorded?.uri) {
+        if (isMountedRef.current) {
+          setVoiceError('Could not save audio recording.');
+        }
+        return;
+      }
+
+      const res = await uploadMobileVoiceMessage({
+        uri: recorded.uri,
+        recipientId: guiderId,
+        durationSec: recorded.durationSec,
+      });
+
+      if (isMountedRef.current && res?.message) {
+        setMessages((prev) => {
+          if (prev.some((m) => m._id === res.message._id)) return prev;
+          return [...prev, res.message];
+        });
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setVoiceError(err.message || 'Failed to upload voice note');
+      }
+    } finally {
+      isSendingVoiceRef.current = false;
+      if (isMountedRef.current) {
+        setSendingVoice(false);
+        setElapsedSec(0);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (recording && elapsedSec >= 120) {
+      handleStopAndSendVoice();
+    }
+  }, [recording, elapsedSec]);
+
+  async function handleTogglePlayVoice(item) {
+    if (playingId === item._id) {
+      await stopMobileVoicePlayback();
+      setPlayingId(null);
+      setPlayProgress(0);
+      return;
+    }
+    setPlayingId(item._id);
+    setPlayProgress(0);
+    await playMobileVoiceUrl(item.audioUrl, item._id, (status) => {
+      if (!isMountedRef.current) return;
+      if (status.finished) {
+        setPlayingId(null);
+        setPlayProgress(0);
+      } else {
+        setPlayProgress(status.progress || 0);
+      }
+    });
+  }
+
+  const renderModeSwitcher = () => {
+    const voiceLive = voiceState.status === 'connected';
+    return (
+      <View style={[styles.modeHeader, { paddingTop: topInset + 14 }]}>
+        <StatusBar style="dark" backgroundColor={COLORS.canvas} />
+        <View style={styles.modeTitleRow}>
+          <Text style={styles.pageTitle}>Team Radio</Text>
+          {voiceLive ? (
+            <View style={styles.liveHeaderPill}>
+              <View style={styles.liveHeaderDot} />
+              <Text style={styles.liveHeaderText}>Voice Live</Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.modeBar}>
+          <SlidingSegment
+            selectedKey={commMode}
+            onSelect={(key) => {
+              triggerSmoothLayout();
+              setCommMode(key);
+            }}
+            activeColor={commMode === 'voice' && voiceLive ? COLORS.emerald : COLORS.surface}
+            style={{ flex: 1 }}
+            options={[
+              {
+                key: 'chat',
+                renderLabel: (active) => (
+                  <>
+                    <Ionicons
+                      name={active ? 'chatbubbles' : 'chatbubbles-outline'}
+                      size={15}
+                      color={active ? COLORS.ink : COLORS.inkMuted}
+                    />
+                    <Text
+                      style={[
+                        styles.modeTabText,
+                        active && { color: COLORS.ink, fontWeight: '700' },
+                      ]}
+                    >
+                      Direct Chat
+                    </Text>
+                  </>
+                ),
+              },
+              {
+                key: 'voice',
+                renderLabel: (active) => {
+                  const isEmeraldBg = active && voiceLive;
+                  return (
+                    <>
+                      <Ionicons
+                        name={active ? 'headset' : 'headset-outline'}
+                        size={15}
+                        color={
+                          isEmeraldBg
+                            ? COLORS.white
+                            : voiceLive
+                              ? COLORS.emerald
+                              : active
+                                ? COLORS.ink
+                                : COLORS.inkMuted
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.modeTabText,
+                          active && {
+                            color: isEmeraldBg ? COLORS.white : COLORS.ink,
+                            fontWeight: '700',
+                          },
+                          !active && voiceLive && { color: COLORS.emerald, fontWeight: '700' },
+                        ]}
+                      >
+                        Live Voice
+                      </Text>
+                      {totalOnlineInVoice > 0 && (
+                        <View style={styles.modeBadge}>
+                          <Text style={styles.modeBadgeText}>{totalOnlineInVoice}</Text>
+                        </View>
+                      )}
+                    </>
+                  );
+                },
+              },
+            ]}
+          />
+        </View>
+      </View>
+    );
+  };
+
+  if (commMode === 'voice') {
+    return (
+      <View style={styles.container}>
+        {renderModeSwitcher()}
+        <LiveVoiceChannelsView />
+      </View>
+    );
+  }
+
+  if (!guiderId) {
+    return (
+      <View style={styles.container}>
+        {renderModeSwitcher()}
+        <View style={styles.emptyWrap}>
+          <View style={styles.emptyIconWrap}>
+            <Ionicons name="radio-outline" size={28} color={COLORS.inkMuted} />
+          </View>
+          <Text style={styles.emptyTitle}>
+            {isGuider ? 'No Admin Contact Available' : 'No Guider Assigned'}
+          </Text>
+          <Text style={styles.emptySub}>
+            {isGuider
+              ? 'Ask your JGM Operations Admin to activate an admin contact account.'
+              : 'Ask your JGM Admin to assign a reporting Guider to your account. You can still join Operations Voice Room under Live Voice.'}
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={90}
+    >
+      {renderModeSwitcher()}
+      <View style={styles.header}>
+        <View style={styles.headerLeft}>
+          <View style={styles.guiderAvatar}>
+            {activePeer?.avatarUrl ? (
+              <Image source={{ uri: activePeer.avatarUrl }} style={styles.guiderAvatarImg} />
+            ) : (
+              <Text style={styles.guiderAvatarText}>{getInitials(guiderName)}</Text>
+            )}
+          </View>
+          <View>
+            <Text style={styles.headerName}>{guiderName}</Text>
+            <Text style={styles.headerSub}>Direct Chat & Live Walkie-Talkie</Text>
+          </View>
+        </View>
+        <TouchableOpacity
+          style={[styles.radioChip, walkieAutoPlay ? styles.radioChipOn : styles.radioChipOff]}
+          onPress={() => setWalkieAutoPlay((v) => !v)}
+          activeOpacity={0.75}
+        >
+          <Ionicons
+            name={walkieAutoPlay ? 'volume-high' : 'volume-mute'}
+            size={14}
+            color={walkieAutoPlay ? COLORS.emerald : COLORS.inkMuted}
+          />
+          <Text style={walkieAutoPlay ? styles.radioChipTextOn : styles.radioChipTextOff}>
+            {walkieAutoPlay ? 'Radio ON' : 'Muted'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {isGuider && guiderPeers.length > 1 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.peerBar}
+          contentContainerStyle={styles.peerBarContent}
+        >
+          {guiderPeers.map((peer) => {
+            const active = peer.id === guiderId;
+            return (
+              <TouchableOpacity
+                key={peer.id}
+                style={[styles.peerChip, active && styles.peerChipActive]}
+                onPress={() => setSelectedPeer(peer)}
+              >
+                <Text style={[styles.peerChipText, active && styles.peerChipTextActive]}>
+                  {peer.role === 'admin' ? `${peer.name} (Admin)` : peer.name}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      )}
+
+      {activeSpeaker && (
+        <View style={styles.talkingBar}>
+          <Ionicons name="radio" size={15} color="#ECFDF5" />
+          <Text style={styles.talkingText}>
+            {activeSpeaker.isBroadcast
+              ? `TEAM BROADCAST · ${activeSpeaker.fromName} speaking...`
+              : `${activeSpeaker.fromName} is speaking live...`}
+          </Text>
+        </View>
+      )}
+
+      {totalOnlineInVoice > 0 && voiceState.status !== 'connected' && (
+        <TouchableOpacity
+          style={styles.liveVoiceInviteBar}
+          onPress={() => setCommMode('voice')}
+          activeOpacity={0.85}
+        >
+          <View style={styles.liveVoiceInviteDot} />
+          <Text style={styles.liveVoiceInviteText} numberOfLines={1}>
+            {totalOnlineInVoice} {totalOnlineInVoice === 1 ? 'person' : 'people'} active in Live Voice
+          </Text>
+          <View style={styles.liveVoiceInviteCta}>
+            <Ionicons name="headset" size={12} color={COLORS.chrome} />
+            <Text style={styles.liveVoiceInviteCtaText}>Join</Text>
+          </View>
+        </TouchableOpacity>
+      )}
+
+      <FlatList
+        ref={listRef}
+        data={messages}
+        keyExtractor={(item) => item._id}
+        contentContainerStyle={styles.list}
+        onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
+        ListEmptyComponent={
+          <View style={styles.chatEmpty}>
+            <View style={styles.chatEmptyIcon}>
+              <Ionicons name="chatbubble-ellipses-outline" size={24} color={COLORS.inkMuted} />
+            </View>
+            <Text style={styles.chatEmptyTitle}>Start chatting with {guiderName}</Text>
+            <Text style={styles.chatEmptySub}>
+              Send a message or tap the green mic to send a walkie-talkie voice note.
+            </Text>
+          </View>
+        }
+        renderItem={({ item }) => {
+          const isMine = item.senderId === user.id;
+          const isVoice = item.type === 'voice' && Boolean(item.audioUrl);
+          const isPlaying = playingId === item._id;
+
+          return (
+            <View style={[styles.bubbleRow, isMine ? styles.rowRight : styles.rowLeft]}>
+              <View style={[styles.bubble, isMine ? styles.bubbleMine : styles.bubbleOther]}>
+                {isVoice ? (
+                  <View style={styles.voiceBox}>
+                    {item.isBroadcast && (
+                      <View style={styles.broadcastBadge}>
+                        <Ionicons name="megaphone" size={10} color={COLORS.amberText} />
+                        <Text style={styles.broadcastBadgeText}>TEAM BROADCAST</Text>
+                      </View>
+                    )}
+                    <View style={styles.voiceControls}>
+                      <TouchableOpacity
+                        style={[styles.playBtn, isMine ? styles.playBtnMine : styles.playBtnOther]}
+                        onPress={() => handleTogglePlayVoice(item)}
+                      >
+                        <Ionicons
+                          name={isPlaying ? 'stop' : 'play'}
+                          size={15}
+                          color={isMine ? COLORS.chrome : COLORS.white}
+                          style={!isPlaying ? { marginLeft: 2 } : undefined}
+                        />
+                      </TouchableOpacity>
+                      <View style={styles.voiceMeta}>
+                        <View style={styles.waveformRow}>
+                          {WAVE_HEIGHTS.map((h, i) => {
+                            const pct = ((i + 1) / WAVE_HEIGHTS.length) * 100;
+                            const filled = isPlaying && playProgress >= pct - 4;
+                            return (
+                              <View
+                                key={i}
+                                style={[
+                                  styles.waveBar,
+                                  { height: h },
+                                  isMine
+                                    ? filled
+                                      ? styles.fillMine
+                                      : styles.trackMine
+                                    : filled
+                                      ? styles.fillOther
+                                      : styles.trackOther,
+                                ]}
+                              />
+                            );
+                          })}
+                        </View>
+                        <Text style={[styles.voiceDur, isMine ? styles.timeMine : styles.timeOther]}>
+                          Voice · {formatVoiceDuration(item.audioDurationSec)}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                ) : (
+                  <Text style={[styles.msgText, isMine ? styles.textMine : styles.textOther]}>
+                    {item.text}
+                  </Text>
+                )}
+                <Text style={[styles.timeText, isMine ? styles.timeMine : styles.timeOther]}>
+                  {formatTimeIST(item.createdAt)}
+                </Text>
+              </View>
+            </View>
+          );
+        }}
+      />
+
+      {voiceError ? <Text style={styles.voiceError}>{voiceError}</Text> : null}
+
+      {recording ? (
+        <View style={[styles.recordingBar, !keyboardOpen && { marginBottom: bottomDockClearance }]}>
+          <View style={styles.recordingInfo}>
+            <View style={styles.redDot} />
+            <Text style={styles.recordingTimer}>{formatVoiceDuration(elapsedSec)}</Text>
+            <Text style={styles.recordingLabel}>Talking live...</Text>
+          </View>
+          <View style={styles.recordingActions}>
+            <TouchableOpacity style={styles.cancelVoiceBtn} onPress={handleCancelVoice}>
+              <Ionicons name="trash-outline" size={17} color={COLORS.inkSecondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.sendVoiceBtn, sendingVoice && { opacity: 0.5 }]}
+              disabled={sendingVoice}
+              onPress={handleStopAndSendVoice}
+            >
+              <Ionicons name="stop" size={13} color={COLORS.white} />
+              <Text style={styles.sendText}>Send Voice</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : (
+        <View style={[styles.inputRow, !keyboardOpen && { marginBottom: bottomDockClearance }]}>
+          <TouchableOpacity
+            style={[styles.micBtn, sendingVoice && { opacity: 0.5 }]}
+            disabled={sendingVoice}
+            onPress={handleStartVoice}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="mic" size={20} color={COLORS.white} />
+          </TouchableOpacity>
+          <TextInput
+            style={styles.input}
+            value={text}
+            onChangeText={setText}
+            editable={!sendingVoice}
+            placeholder={sendingVoice ? 'Uploading voice clip...' : 'Message or tap mic to talk...'}
+            placeholderTextColor={COLORS.inkSubtle}
+          />
+          <TouchableOpacity
+            style={[styles.sendBtn, (!text.trim() || sending || sendingVoice) && { opacity: 0.45 }]}
+            disabled={!text.trim() || sending || sendingVoice}
+            onPress={handleSend}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="send" size={17} color={COLORS.white} />
+          </TouchableOpacity>
+        </View>
+      )}
+    </KeyboardAvoidingView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: COLORS.canvas },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: COLORS.surface,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  guiderAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: COLORS.chrome,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  guiderAvatarImg: {
+    width: '100%',
+    height: '100%',
+  },
+  guiderAvatarText: {
+    color: COLORS.white,
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  headerName: { fontSize: 15, fontWeight: '700', color: COLORS.ink },
+  headerSub: { fontSize: 11, color: COLORS.inkMuted, marginTop: 1 },
+  radioChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+  },
+  radioChipOn: { backgroundColor: COLORS.emeraldSoft, borderColor: '#A7F3D0' },
+  radioChipOff: { backgroundColor: COLORS.surfaceMuted, borderColor: COLORS.borderStrong },
+  radioChipTextOn: { color: COLORS.emerald, fontSize: 11, fontWeight: '700' },
+  radioChipTextOff: { color: COLORS.inkMuted, fontSize: 11, fontWeight: '600' },
+  talkingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#065F46',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  talkingText: { color: '#ECFDF5', fontSize: 12, fontWeight: '700' },
+  list: { padding: 14, paddingBottom: 20 },
+  bubbleRow: { marginBottom: 10, flexDirection: 'row' },
+  rowRight: { justifyContent: 'flex-end' },
+  rowLeft: { justifyContent: 'flex-start' },
+  bubble: { maxWidth: '84%', borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10 },
+  bubbleMine: { backgroundColor: COLORS.chrome, borderBottomRightRadius: 5 },
+  bubbleOther: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderBottomLeftRadius: 5,
+  },
+  msgText: { fontSize: 14, lineHeight: 20 },
+  textMine: { color: COLORS.white },
+  textOther: { color: COLORS.ink },
+  timeText: { fontSize: 10, marginTop: 4 },
+  timeMine: { color: COLORS.chromeMuted, textAlign: 'right' },
+  timeOther: { color: COLORS.inkSubtle },
+  voiceBox: { minWidth: 195 },
+  broadcastBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    alignSelf: 'flex-start',
+    backgroundColor: COLORS.amberLight,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    marginBottom: 6,
+  },
+  broadcastBadgeText: { fontSize: 9, fontWeight: '800', color: COLORS.amberText },
+  voiceControls: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  playBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  playBtnMine: { backgroundColor: '#F59E0B' },
+  playBtnOther: { backgroundColor: COLORS.chrome },
+  voiceMeta: { flex: 1 },
+  progressTrack: { height: 5, borderRadius: 3, overflow: 'hidden' },
+  trackMine: { backgroundColor: 'rgba(255,255,255,0.2)' },
+  trackOther: { backgroundColor: COLORS.border },
+  progressFill: { height: '100%', borderRadius: 3 },
+  fillMine: { backgroundColor: '#F59E0B' },
+  fillOther: { backgroundColor: COLORS.chrome },
+  voiceDur: { fontSize: 11, marginTop: 4 },
+  voiceError: {
+    backgroundColor: COLORS.dangerLight,
+    color: COLORS.danger,
+    fontSize: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  recordingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 10,
+    backgroundColor: COLORS.dangerSoft,
+    borderTopWidth: 1,
+    borderTopColor: '#FECACA',
+  },
+  recordingInfo: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  redDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: COLORS.danger },
+  recordingTimer: { fontSize: 14, fontWeight: '800', color: '#991B1B' },
+  recordingLabel: { fontSize: 12, color: '#7F1D1D' },
+  recordingActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  cancelVoiceBtn: {
+    width: 38,
+    height: 38,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.surface,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sendVoiceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.danger,
+    borderRadius: 11,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  inputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: COLORS.surface,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: COLORS.border,
+    gap: 8,
+  },
+  micBtn: {
+    width: 42,
+    height: 42,
+    backgroundColor: COLORS.emerald,
+    borderRadius: 21,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  input: {
+    flex: 1,
+    backgroundColor: COLORS.canvas,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 22,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: COLORS.ink,
+  },
+  sendBtn: {
+    width: 42,
+    height: 42,
+    backgroundColor: COLORS.chrome,
+    borderRadius: 21,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  sendText: { color: COLORS.white, fontWeight: '700', fontSize: 13 },
+  emptyWrap: {
+    flex: 1,
+    backgroundColor: COLORS.canvas,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  emptyIconWrap: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    backgroundColor: COLORS.surfaceMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  emptyTitle: { fontSize: 16, fontWeight: '700', color: COLORS.ink },
+  emptySub: { marginTop: 6, fontSize: 13, color: COLORS.inkMuted, textAlign: 'center' },
+  peerBar: {
+    flexGrow: 0,
+    backgroundColor: COLORS.surface,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
+  peerBarContent: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 8,
+    flexDirection: 'row',
+  },
+  peerChip: {
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+    backgroundColor: COLORS.canvas,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  peerChipActive: {
+    backgroundColor: COLORS.chrome,
+    borderColor: COLORS.chrome,
+  },
+  peerChipText: { fontSize: 11, fontWeight: '600', color: COLORS.inkSecondary },
+  peerChipTextActive: { color: COLORS.white, fontWeight: '700' },
+  modeHeader: {
+    backgroundColor: COLORS.canvas,
+    paddingHorizontal: 18,
+    paddingBottom: 10,
+  },
+  modeTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  pageTitle: {
+    fontSize: 28,
+    fontWeight: '800',
+    color: COLORS.ink,
+    letterSpacing: -0.6,
+  },
+  liveHeaderPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: COLORS.emeraldSoft,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADIUS.pill,
+  },
+  liveHeaderDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: COLORS.emeraldBright,
+  },
+  liveHeaderText: {
+    color: COLORS.emerald,
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  modeBar: {
+    flexDirection: 'row',
+  },
+  modeTab: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 11,
+    backgroundColor: COLORS.canvas,
+    borderWidth: 1,
+    borderColor: COLORS.borderStrong,
+  },
+  modeTabActive: {
+    backgroundColor: COLORS.chrome,
+    borderColor: COLORS.chrome,
+  },
+  modeTabLive: {
+    backgroundColor: COLORS.emerald,
+    borderColor: COLORS.emerald,
+  },
+  modeTabText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.inkSecondary,
+  },
+  modeTabTextActive: {
+    color: COLORS.white,
+  },
+  modeBadge: {
+    backgroundColor: '#10B981',
+    borderRadius: 9,
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modeBadgeText: {
+    color: '#090D14',
+    fontSize: 10,
+    fontWeight: '900',
+  },
+  waveformRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    height: 22,
+  },
+  waveBar: {
+    width: 3,
+    borderRadius: 2,
+  },
+  liveVoiceInviteBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#0A1612',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(16,185,129,0.35)',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  liveVoiceInviteDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#10B981',
+  },
+  liveVoiceInviteText: {
+    flex: 1,
+    color: '#A7F3D0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  liveVoiceInviteCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#10B981',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  liveVoiceInviteCtaText: {
+    color: COLORS.chrome,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  chatEmpty: {
+    marginTop: 72,
+    alignItems: 'center',
+    paddingHorizontal: 28,
+  },
+  chatEmptyIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    backgroundColor: COLORS.surfaceMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 10,
+  },
+  chatEmptyTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.ink,
+  },
+  chatEmptySub: {
+    marginTop: 5,
+    fontSize: 12.5,
+    color: COLORS.inkMuted,
+    textAlign: 'center',
+    lineHeight: 18,
+  },
+});

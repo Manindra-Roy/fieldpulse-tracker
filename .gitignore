@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+*/node_modules/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+*/.env
+*/.env.local
+*/.env.*.local
+
+# Build outputs
+dashboard/dist/
+mobile/.expo/
+mobile/android/
+mobile/ios/
+mobile/dist/
+
+# Logs & OS
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Credentials & APKs (keep .gitkeep)
+*.apk
+server/serviceAccountKey.json
+server/firebase-service-account.json
+*firebase-adminsdk*.json
+*.p12
+*.jks
+*.keystore

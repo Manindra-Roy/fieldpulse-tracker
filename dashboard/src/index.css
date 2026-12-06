@@ -1,0 +1,168 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --jgm-bg: #f6f8f6;
+  --jgm-surface: #ffffff;
+  --jgm-surface-2: #f3faf2;
+  --jgm-border: #e5eae5;
+  --jgm-green: #16a34a;
+  --jgm-green-dark: #15803d;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: var(--jgm-bg);
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono,
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+.leaflet-container {
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+  height: 100%;
+  width: 100%;
+  background: #edf3ee;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Bright frosted Leaflet zoom & draw controls */
+.leaflet-bar {
+  border: 1px solid #e2e8f0 !important;
+  border-radius: 12px !important;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1) !important;
+}
+
+.leaflet-bar a {
+  background-color: rgba(255, 255, 255, 0.96) !important;
+  color: #1e293b !important;
+  border-bottom: 1px solid #f1f5f9 !important;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.leaflet-bar a:hover {
+  background-color: #f0fdf4 !important;
+  color: #15803d !important;
+}
+
+.leaflet-draw-toolbar a {
+  background-color: #ffffff !important;
+  color: #18181b !important;
+  border-bottom: 1px solid #e2e8f0 !important;
+}
+
+.leaflet-draw-toolbar a:hover {
+  background-color: #dcfce7 !important;
+  color: #14532d !important;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 16px !important;
+  border: 1px solid #e5eae5 !important;
+  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.14) !important;
+}
+
+.leaflet-popup-tip {
+  box-shadow: none !important;
+}
+
+.jgm-agent-marker {
+  background: transparent;
+  border: none;
+}
+
+.jgm-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(22, 163, 74, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(22, 163, 74, 0.07) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+@keyframes pulseRing {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.9;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.breach-ring {
+  animation: pulseRing 1.6s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+@keyframes voiceWave {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.voice-wave-bar {
+  animation: voiceWave 0.72s ease-in-out infinite;
+  transform-origin: bottom;
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+.jgm-float-slow {
+  animation: floatSlow 4.2s ease-in-out infinite;
+}
+
+.jgm-float-slow-delayed {
+  animation: floatSlow 4.8s ease-in-out 1.1s infinite;
+}
+
+/* Clean minimal light scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(22, 163, 74, 0.4);
+}

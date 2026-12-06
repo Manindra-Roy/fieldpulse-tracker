@@ -1,0 +1,1073 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ClipboardList,
+  Crosshair,
+  GitBranch,
+  MapPin,
+  MessageSquare,
+  MousePointer2,
+  Pentagon,
+  Route,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { apiRequest } from '../api/client';
+import { connectSocket, disconnectSocket, getSocket } from '../api/socket';
+import TopBar from '../components/layout/TopBar';
+import ProfileModal from '../components/layout/ProfileModal';
+import LiveMap from '../components/map/LiveMap';
+import DispatchPinModal from '../components/map/DispatchPinModal';
+import SaveGeofenceModal from '../components/map/SaveGeofenceModal';
+import ProximityFinderCard from '../components/map/ProximityFinder';
+import AgentCards from '../components/panels/AgentCards';
+import ChatDrawer from '../components/panels/ChatDrawer';
+import GuiderAssignmentsPanel from '../components/panels/GuiderAssignmentsPanel';
+import RoutePlaybackPanel from '../components/panels/RoutePlaybackPanel';
+import AlertsToast from '../components/panels/AlertsToast';
+import VoiceBroadcastBar from '../components/panels/VoiceBroadcastBar';
+import LiveVoicePanel from '../components/panels/LiveVoicePanel';
+import UserManagement from '../components/admin/UserManagement';
+import ReportsExport from '../components/admin/ReportsExport';
+import { findNearestAgents } from '../utils/geo';
+import { getTodayIST } from '../utils/formatters';
+import { WebLiveVoiceClient } from '../utils/liveVoiceClient';
+import {
+  autoPlayVoiceUrl,
+  playWalkieChirp,
+  stopAutoPlayingVoice,
+} from '../utils/voiceRecorder';
+
+export default function DashboardPage() {
+  const { user, logout, updateUser } = useAuth();
+  const [activeView, setActiveView] = useState('map'); // map | reports | users
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [socketConnected, setSocketConnected] = useState(false);
+
+  // Core state
+  const [agents, setAgents] = useState([]);
+  const [pins, setPins] = useState([]);
+  const [geofences, setGeofences] = useState([]);
+  const [alerts, setAlerts] = useState([]);
+
+  // Map interactive modes: 'inspect' | 'dispatch' | 'proximity' | 'geofence'
+  const [mapMode, setMapMode] = useState('inspect');
+  const [selectedAgentId, setSelectedAgentId] = useState(null);
+  const [selectedGuiderId, setSelectedGuiderId] = useState(null);
+  const [showAssignmentLinks, setShowAssignmentLinks] = useState(true);
+  const [assignmentsPanelOpen, setAssignmentsPanelOpen] = useState(false);
+  const [focusTarget, setFocusTarget] = useState(null);
+  const [fitBoundsTarget, setFitBoundsTarget] = useState(null);
+
+  // Proximity finder
+  const [proximityTarget, setProximityTarget] = useState(null);
+
+  // Pin dispatch modal
+  const [dispatchModal, setDispatchModal] = useState({
+    open: false,
+    coords: null,
+    agentId: null,
+  });
+
+  // Geofence modal
+  const [drawnGeometry, setDrawnGeometry] = useState(null);
+
+  // Chat drawer & Walkie-Talkie voice
+  const [chatPeer, setChatPeer] = useState(null);
+  const chatPeerRef = useRef(null);
+  const [incomingMessage, setIncomingMessage] = useState(null);
+  const [unreadByAgent, setUnreadByAgent] = useState({});
+  const [walkieAutoPlay, setWalkieAutoPlay] = useState(true);
+  const walkieAutoPlayRef = useRef(true);
+  const [activeSpeaker, setActiveSpeaker] = useState(null);
+  const [nowPlayingVoice, setNowPlayingVoice] = useState(null);
+
+  // Live Voice Channels (full-duplex WebRTC team & operations audio)
+  const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
+  const [voiceRoomsList, setVoiceRoomsList] = useState([]);
+  const [liveVoiceState, setLiveVoiceState] = useState({
+    status: 'idle',
+    roomId: null,
+    roomName: '',
+    lastRoomId: null,
+    selfSocketId: null,
+    connectedAt: null,
+    muted: false,
+    deafened: false,
+    pttMode: false,
+    pttActive: false,
+    speaking: false,
+    audioLevel: 0,
+    autoplayBlocked: false,
+    locallyMutedPeers: [],
+    error: '',
+    participants: [],
+    peerStates: {},
+  });
+  const liveVoiceClientRef = useRef(null);
+
+  useEffect(() => {
+    const client = new WebLiveVoiceClient({
+      onStateChange: (snapshot) => setLiveVoiceState(snapshot),
+    });
+    liveVoiceClientRef.current = client;
+    return () => {
+      client.destroy();
+      liveVoiceClientRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    chatPeerRef.current = chatPeer;
+  }, [chatPeer]);
+
+  useEffect(() => {
+    walkieAutoPlayRef.current = walkieAutoPlay;
+    if (!walkieAutoPlay) {
+      stopAutoPlayingVoice();
+      setNowPlayingVoice(null);
+    }
+  }, [walkieAutoPlay]);
+
+  // Route playback
+  const [playbackOpen, setPlaybackOpen] = useState(false);
+  const [playbackAgentId, setPlaybackAgentId] = useState('');
+  const [playbackDate, setPlaybackDate] = useState(getTodayIST());
+  const [playbackData, setPlaybackData] = useState(null);
+  const [playbackLoading, setPlaybackLoading] = useState(false);
+  const [playbackError, setPlaybackError] = useState('');
+  const [playbackIndex, setPlaybackIndex] = useState(0);
+  const [mobileRosterOpen, setMobileRosterOpen] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const lastISTDateRef = useRef(getTodayIST());
+  const hasDisconnectedRef = useRef(false);
+
+  const loadInitialData = useCallback(async () => {
+    try {
+      const todayIST = getTodayIST();
+      const [liveRes, pinsRes, fencesRes, threadsRes] = await Promise.all([
+        apiRequest('/api/locations/live'),
+        apiRequest(`/api/pins?date=${todayIST}`),
+        apiRequest('/api/geofences'),
+        apiRequest('/api/messages/threads').catch(() => ({ threads: [] })),
+      ]);
+      setAgents(liveRes.agents || []);
+      setPins(pinsRes.pins || []);
+      setGeofences(fencesRes.geofences || []);
+      setActionError('');
+      if (Array.isArray(threadsRes?.threads)) {
+        const unreadMap = {};
+        for (const t of threadsRes.threads) {
+          if (t?.peerId && t.unreadCount > 0) {
+            unreadMap[t.peerId] = t.unreadCount;
+          }
+        }
+        setUnreadByAgent(unreadMap);
+      }
+    } catch (err) {
+      setActionError(err.message || 'Failed to refresh live dashboard data');
+    }
+  }, []);
+
+  useEffect(() => {
+    loadInitialData();
+  }, [loadInitialData]);
+
+  // Safety timeout so activeSpeaker indicator never remains stuck if remote peer drops silently
+  useEffect(() => {
+    if (!activeSpeaker) return undefined;
+    const t = setTimeout(() => setActiveSpeaker(null), 125000);
+    return () => clearTimeout(t);
+  }, [activeSpeaker]);
+
+  // Periodically decay stale agent status (idle > 5m, offline > 15m) & handle midnight IST rollover
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const todayIST = getTodayIST();
+      if (todayIST !== lastISTDateRef.current) {
+        lastISTDateRef.current = todayIST;
+        setPlaybackDate(todayIST);
+        loadInitialData();
+        return;
+      }
+
+      const now = Date.now();
+      setAgents((prev) =>
+        prev.map((ag) => {
+          if (!ag.punchedIn || !ag.lastSeen) return ag;
+          const ageMs = now - new Date(ag.lastSeen).getTime();
+          if (!Number.isFinite(ageMs)) return ag;
+          let nextStatus = ag.status;
+          if (ageMs > 15 * 60 * 1000) nextStatus = 'offline';
+          else if (ageMs > 5 * 60 * 1000) nextStatus = 'idle';
+          if (nextStatus === ag.status) return ag;
+          return {
+            ...ag,
+            status: nextStatus,
+            speedKmh: nextStatus === 'active' ? ag.speedKmh : 0,
+          };
+        })
+      );
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [loadInitialData]);
+
+  // Socket.io Real-Time Telemetry & Events
+  useEffect(() => {
+    const socket = connectSocket();
+    if (!socket) return undefined;
+
+    const handleConnect = () => {
+      setSocketConnected(true);
+      // Only re-fetch full REST state on reconnect after a disconnect (avoids duplicate boot burst)
+      if (hasDisconnectedRef.current) {
+        hasDisconnectedRef.current = false;
+        loadInitialData();
+      }
+    };
+    const handleDisconnect = () => {
+      hasDisconnectedRef.current = true;
+      setSocketConnected(false);
+    };
+
+    const mergeAgentUpdate = (updated) => {
+      if (!updated?.agentId) return;
+      setAgents((prev) => {
+        const idx = prev.findIndex((a) => a.agentId === updated.agentId);
+        if (idx === -1) return [updated, ...prev];
+        const next = [...prev];
+        const prevAgent = next[idx];
+        const resetPrevShift = updated.punchedIn || (updated.date && updated.date !== prevAgent.date);
+        next[idx] = {
+          ...prevAgent,
+          ...updated,
+          ...(resetPrevShift ? { roadSnappedKm: null, punchOutTime: null } : {}),
+        };
+        return next;
+      });
+    };
+
+    const handleSnapshot = (snapshot) => {
+      if (!Array.isArray(snapshot)) return;
+      setAgents((prev) => {
+        const map = new Map(prev.map((a) => [a.agentId, a]));
+        for (const item of snapshot) {
+          const existing = map.get(item.agentId) || {};
+          map.set(item.agentId, {
+            ...existing,
+            ...item,
+            ...(item.punchedIn ? { roadSnappedKm: null, punchOutTime: null } : {}),
+          });
+        }
+        return Array.from(map.values());
+      });
+    };
+
+    const handlePunchedOut = (payload) => {
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.agentId === payload.agentId
+            ? {
+                ...a,
+                status: 'punched_out',
+                punchedIn: false,
+                speedKmh: 0,
+                breachedGeofenceIds: [],
+                roadSnappedKm: payload.roadSnappedKm,
+                liveDistanceMeters: payload.liveDistanceMeters,
+                liveDistanceKm: Number(((payload.liveDistanceMeters || 0) / 1000).toFixed(2)),
+                punchOutTime: payload.punchOutTime,
+              }
+            : a
+        )
+      );
+    };
+
+    const handleAlert = (alertPayload) => {
+      const id = `${alertPayload.agentId}-${alertPayload.geofenceId}-${Date.now()}`;
+      setAlerts((prev) => [{ ...alertPayload, id }, ...prev].slice(0, 12));
+      if (alertPayload.type === 'geofence_recovered') {
+        setTimeout(() => {
+          setAlerts((prev) => prev.filter((a) => a.id !== id));
+        }, 8000);
+      }
+    };
+
+    const handlePinUpdated = (updatedPin) => {
+      if (!updatedPin?._id) return;
+      setPins((prev) => {
+        const idx = prev.findIndex((p) => p._id === updatedPin._id);
+        if (idx === -1) return [updatedPin, ...prev];
+        const next = [...prev];
+        next[idx] = updatedPin;
+        return next;
+      });
+    };
+
+    const handleGeofenceUpdated = (payload) => {
+      if (!payload) return;
+      if (payload.action === 'deleted' && payload.geofenceId) {
+        setGeofences((prev) => prev.filter((f) => f._id !== payload.geofenceId));
+      } else if (payload.geofence?._id) {
+        setGeofences((prev) => {
+          const idx = prev.findIndex((f) => f._id === payload.geofence._id);
+          if (idx === -1) return [payload.geofence, ...prev];
+          const next = [...prev];
+          next[idx] = payload.geofence;
+          return next;
+        });
+      }
+    };
+
+    const handleChatMessage = (msg) => {
+      setIncomingMessage(msg);
+      if (msg.senderId !== user.id) {
+        if (!chatPeerRef.current || chatPeerRef.current.agentId !== msg.senderId) {
+          setUnreadByAgent((u) => ({
+            ...u,
+            [msg.senderId]: (u[msg.senderId] || 0) + 1,
+          }));
+        }
+      }
+    };
+
+    const handleVoiceTalking = (payload) => {
+      if (!payload?.fromUserId || payload.fromUserId === user.id) return;
+      if (payload.isTalking) {
+        setActiveSpeaker(payload);
+      } else {
+        setActiveSpeaker((cur) => (cur?.fromUserId === payload.fromUserId ? null : cur));
+      }
+    };
+
+    const handleVoiceClip = async (clip) => {
+      if (!clip?.audioUrl || clip.senderId === user.id) return;
+      setActiveSpeaker((cur) => (cur?.fromUserId === clip.senderId ? null : cur));
+      if (!walkieAutoPlayRef.current) return;
+
+      playWalkieChirp('in');
+      setNowPlayingVoice({ ...clip, blocked: false });
+      const res = await autoPlayVoiceUrl(clip.audioUrl, () => {
+        setNowPlayingVoice((cur) => (cur?._id === clip._id ? null : cur));
+      });
+      if (res?.blocked) {
+        setNowPlayingVoice({ ...clip, blocked: true });
+      }
+    };
+
+    const handleVoicePresence = (payload) => {
+      if (Array.isArray(payload?.rooms)) {
+        setVoiceRoomsList(payload.rooms);
+      }
+    };
+
+    const handleVoiceRoomUpdate = ({ roomId, participants }) => {
+      if (!roomId || !Array.isArray(participants)) return;
+      setVoiceRoomsList((prev) => {
+        if (!prev.some((r) => r.roomId === roomId)) {
+          socket.emit('voice_room:list');
+          return prev;
+        }
+        return prev.map((r) => (r.roomId === roomId ? { ...r, participants } : r));
+      });
+    };
+
+    liveVoiceClientRef.current?.attachSocket(socket);
+
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
+    socket.on('guider:agents_snapshot', handleSnapshot);
+    socket.on('guider:agent_moved', mergeAgentUpdate);
+    socket.on('guider:agent_punched_in', mergeAgentUpdate);
+    socket.on('guider:agent_punched_out', handlePunchedOut);
+    socket.on('guider:geofence_breach', handleAlert);
+    socket.on('guider:geofence_recovered', handleAlert);
+    socket.on('guider:pin_updated', handlePinUpdated);
+    socket.on('guider:geofence_updated', handleGeofenceUpdated);
+    socket.on('chat:message', handleChatMessage);
+    socket.on('voice:talking', handleVoiceTalking);
+    socket.on('voice:clip', handleVoiceClip);
+    socket.on('voice_room:presence', handleVoicePresence);
+    socket.on('voice_room:room_update', handleVoiceRoomUpdate);
+
+    if (socket.connected) {
+      setSocketConnected(true);
+      socket.emit('voice_room:list');
+    }
+
+    return () => {
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
+      socket.off('guider:agents_snapshot', handleSnapshot);
+      socket.off('guider:agent_moved', mergeAgentUpdate);
+      socket.off('guider:agent_punched_in', mergeAgentUpdate);
+      socket.off('guider:agent_punched_out', handlePunchedOut);
+      socket.off('guider:geofence_breach', handleAlert);
+      socket.off('guider:geofence_recovered', handleAlert);
+      socket.off('guider:pin_updated', handlePinUpdated);
+      socket.off('guider:geofence_updated', handleGeofenceUpdated);
+      socket.off('chat:message', handleChatMessage);
+      socket.off('voice:talking', handleVoiceTalking);
+      socket.off('voice:clip', handleVoiceClip);
+      socket.off('voice_room:presence', handleVoicePresence);
+      socket.off('voice_room:room_update', handleVoiceRoomUpdate);
+      liveVoiceClientRef.current?.leaveRoom(true);
+      liveVoiceClientRef.current?.detachSocket();
+      disconnectSocket({ defer: true });
+    };
+  }, [user.id]);
+
+  // Load route playback whenever playbackAgentId or playbackDate changes
+  useEffect(() => {
+    if (!playbackOpen || !playbackAgentId) {
+      setPlaybackData(null);
+      setPlaybackError('');
+      return undefined;
+    }
+    let cancelled = false;
+    setPlaybackLoading(true);
+    setPlaybackError('');
+    apiRequest(`/api/locations/playback/${playbackAgentId}?date=${playbackDate}`)
+      .then((data) => {
+        if (!cancelled) {
+          setPlaybackData(data);
+          setPlaybackIndex(0);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPlaybackError(err.message || 'Failed to load route playback');
+          setPlaybackData(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPlaybackLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [playbackOpen, playbackAgentId, playbackDate]);
+
+  // Clear ghost guider filter if that guider is deactivated or removed
+  useEffect(() => {
+    if (selectedGuiderId && agents.length > 0 && !agents.some((a) => a.agentId === selectedGuiderId)) {
+      setSelectedGuiderId(null);
+    }
+  }, [selectedGuiderId, agents]);
+
+  const isAdmin = user.role === 'admin';
+
+  const guiderNameById = useMemo(() => {
+    const map = new Map();
+    for (const a of agents) {
+      if (a.role === 'guider') {
+        map.set(a.agentId, a.name);
+      }
+    }
+    return map;
+  }, [agents]);
+
+  const selectedGuiderObj = useMemo(
+    () => (selectedGuiderId ? agents.find((a) => a.agentId === selectedGuiderId) || null : null),
+    [agents, selectedGuiderId]
+  );
+
+  const visibleAgents = useMemo(() => {
+    if (!isAdmin || !selectedGuiderId) return agents;
+    return agents.filter(
+      (ag) => ag.agentId === selectedGuiderId || ag.guiderId === selectedGuiderId
+    );
+  }, [isAdmin, selectedGuiderId, agents]);
+
+  const visiblePins = useMemo(() => {
+    if (!isAdmin || !selectedGuiderId) return pins;
+    const teamIds = new Set(visibleAgents.map((a) => a.agentId));
+    return pins.filter((p) => {
+      const pGuiderId = typeof p.guiderId === 'object' ? p.guiderId?._id : p.guiderId;
+      const pAgentId = typeof p.agentId === 'object' ? p.agentId?._id : p.agentId;
+      return String(pGuiderId) === selectedGuiderId || (pAgentId && teamIds.has(String(pAgentId)));
+    });
+  }, [isAdmin, selectedGuiderId, pins, visibleAgents]);
+
+  const visibleGeofences = useMemo(() => {
+    if (!isAdmin || !selectedGuiderId) return geofences;
+    const teamIds = new Set(visibleAgents.map((a) => a.agentId));
+    return geofences.filter((f) => {
+      const fGuiderId = typeof f.guiderId === 'object' ? f.guiderId?._id : f.guiderId;
+      if (String(fGuiderId) === selectedGuiderId) return true;
+      const assigned = (f.assignedAgentIds || []).map((a) =>
+        typeof a === 'object' ? String(a._id || a.id) : String(a)
+      );
+      if (assigned.some((id) => teamIds.has(id))) return true;
+      // Include org-wide Admin geofences (no specific agent assigned and not owned by another guider)
+      return assigned.length === 0 && !guiderNameById.has(String(fGuiderId));
+    });
+  }, [isAdmin, selectedGuiderId, geofences, visibleAgents, guiderNameById]);
+
+  const nearestAgents = useMemo(() => {
+    if (!proximityTarget) return [];
+    return findNearestAgents(visibleAgents, proximityTarget.lat, proximityTarget.lng, 3);
+  }, [visibleAgents, proximityTarget]);
+
+  const activeOnShiftCount = useMemo(
+    () => agents.filter((a) => a.punchedIn).length,
+    [agents]
+  );
+
+  function handleInspectGuiderTeam(guiderId) {
+    setSelectedGuiderId(guiderId || null);
+    if (!guiderId) return;
+
+    const team = agents.filter((ag) => ag.agentId === guiderId || ag.guiderId === guiderId);
+    const teamIds = new Set(team.map((a) => a.agentId));
+    const teamPins = pins.filter((p) => {
+      const pGuiderId = typeof p.guiderId === 'object' ? p.guiderId?._id : p.guiderId;
+      const pAgentId = typeof p.agentId === 'object' ? p.agentId?._id : p.agentId;
+      return String(pGuiderId) === guiderId || (pAgentId && teamIds.has(String(pAgentId)));
+    });
+
+    const pts = [];
+    for (const a of team) {
+      if (Number.isFinite(a.lat) && Number.isFinite(a.lng)) pts.push([a.lat, a.lng]);
+    }
+    for (const p of teamPins) {
+      if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) pts.push([p.lat, p.lng]);
+    }
+    if (pts.length > 0) {
+      setFitBoundsTarget({ points: pts, ts: Date.now() });
+    }
+  }
+
+  function handleOpenAdminChat() {
+    if (!user.adminContact) return;
+    handleOpenChat({
+      agentId: user.adminContact.id,
+      name: user.adminContact.name,
+      phone: user.adminContact.phone || '',
+      avatarUrl: user.adminContact.avatarUrl || '',
+      role: 'admin',
+    });
+  }
+
+  function handleOpenGuiderChatFromMap(guiderRef) {
+    const gId = typeof guiderRef === 'object' ? guiderRef._id || guiderRef.id : guiderRef;
+    if (!gId) return;
+    const found = agents.find((a) => a.agentId === String(gId));
+    if (found) {
+      handleOpenChat(found);
+    } else if (typeof guiderRef === 'object') {
+      handleOpenChat({
+        agentId: String(gId),
+        name: guiderRef.name || 'Team Guider',
+        phone: guiderRef.phone || '',
+        avatarUrl: guiderRef.avatarUrl || '',
+        role: 'guider',
+      });
+    }
+  }
+
+  function handleSelectAgent(agent) {
+    setSelectedAgentId(agent.agentId);
+    if (Number.isFinite(agent.lat) && Number.isFinite(agent.lng)) {
+      setFocusTarget({ lat: agent.lat, lng: agent.lng, zoom: 16, ts: Date.now() });
+    }
+  }
+
+  function handleMapClick(coords) {
+    if (mapMode === 'proximity') {
+      setAssignmentsPanelOpen(false);
+      setProximityTarget(coords);
+    } else if (mapMode === 'dispatch') {
+      setDispatchModal({ open: true, coords, agentId: null });
+    }
+  }
+
+  async function handleDispatchSubmit(payload) {
+    const res = await apiRequest('/api/pins', {
+      method: 'POST',
+      body: payload,
+    });
+    if (res.pin) {
+      setPins((prev) => [res.pin, ...prev.filter((p) => p._id !== res.pin._id)]);
+    }
+    setMapMode('inspect');
+    setProximityTarget(null);
+  }
+
+  async function handleCancelPin(pinId) {
+    try {
+      const res = await apiRequest(`/api/pins/${pinId}/cancel`, { method: 'PATCH' });
+      if (res.pin) {
+        setPins((prev) => prev.map((p) => (p._id === pinId ? res.pin : p)));
+      }
+      setActionError('');
+    } catch (err) {
+      setActionError(err.message || 'Could not cancel pin');
+    }
+  }
+
+  const handlePolygonDrawn = useCallback((geometry) => {
+    setDrawnGeometry(geometry);
+  }, []);
+
+  async function handleSaveGeofence(payload) {
+    const res = await apiRequest('/api/geofences', {
+      method: 'POST',
+      body: payload,
+    });
+    if (res.geofence) {
+      setGeofences((prev) => [res.geofence, ...prev.filter((f) => f._id !== res.geofence._id)]);
+    }
+    setMapMode('inspect');
+  }
+
+  async function handleDeleteGeofence(id) {
+    try {
+      await apiRequest(`/api/geofences/${id}`, { method: 'DELETE' });
+      setGeofences((prev) => prev.filter((f) => f._id !== id));
+      setAgents((prev) =>
+        prev.map((ag) =>
+          (ag.breachedGeofenceIds || []).includes(id)
+            ? { ...ag, breachedGeofenceIds: ag.breachedGeofenceIds.filter((fId) => fId !== id) }
+            : ag
+        )
+      );
+      setActionError('');
+    } catch (err) {
+      setActionError(err.message || 'Could not delete territory');
+    }
+  }
+
+  function handleOpenChat(agent) {
+    setChatPeer(agent);
+    setMobileRosterOpen(false);
+    setUnreadByAgent((prev) => ({ ...prev, [agent.agentId]: 0 }));
+  }
+
+  function handleOpenPlayback(agent) {
+    setPlaybackAgentId(agent.agentId);
+    setPlaybackOpen(true);
+    setActiveView('map');
+    setProximityTarget(null);
+    setMobileRosterOpen(false);
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#F6F8F6] text-slate-900">
+      <TopBar
+        user={user}
+        activeView={activeView}
+        socketConnected={socketConnected}
+        activeCount={activeOnShiftCount}
+        adminUnreadCount={user.adminContact ? unreadByAgent[user.adminContact.id] || 0 : 0}
+        adminIsTalking={Boolean(
+          user.adminContact && activeSpeaker?.fromUserId === user.adminContact.id
+        )}
+        voiceConnected={liveVoiceState.status === 'connected'}
+        voiceOnlineCount={voiceRoomsList.reduce(
+          (sum, r) => sum + (Array.isArray(r.participants) ? r.participants.length : 0),
+          0
+        )}
+        onOpenLiveVoice={() => {
+          setLiveVoiceOpen(true);
+          getSocket()?.emit('voice_room:list');
+        }}
+        onOpenAdminChat={handleOpenAdminChat}
+        onToggleMobileRoster={() => setMobileRosterOpen((v) => !v)}
+        onChangeView={(next) => {
+          setActiveView(next);
+          setMobileRosterOpen(false);
+        }}
+        onOpenProfile={() => setProfileOpen(true)}
+        onLogout={logout}
+      />
+
+      {actionError && (
+        <div className="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-2 text-xs font-medium text-red-700">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError('')}
+            className="rounded-lg p-0.5 text-red-500 transition hover:bg-red-100 hover:text-red-800"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <AlertsToast
+        alerts={alerts}
+        chatOpen={Boolean(chatPeer)}
+        onDismiss={(id) => setAlerts((prev) => prev.filter((a) => a.id !== id))}
+        onDismissAll={() => setAlerts([])}
+        onLocate={(target) => {
+          setActiveView('map');
+          setFocusTarget({ ...target, ts: Date.now() });
+        }}
+      />
+
+      {activeView === 'users' && user.role === 'admin' ? (
+        <div className="flex-1 overflow-hidden">
+          <UserManagement onUsersChanged={loadInitialData} />
+        </div>
+      ) : activeView === 'reports' ? (
+        <div className="flex-1 overflow-hidden">
+          <ReportsExport />
+        </div>
+      ) : (
+        <div className="relative flex flex-1 overflow-hidden">
+          {/* Mobile Slide-Over Backdrop */}
+          {mobileRosterOpen && (
+            <div
+              className="fixed inset-0 z-[970] bg-slate-900/30 backdrop-blur-[2px] md:hidden"
+              onClick={() => setMobileRosterOpen(false)}
+            />
+          )}
+
+          {/* Left Sidebar: Live Agent & Guider Cards (slide-over drawer on < md) */}
+          <aside
+            className={`${
+              mobileRosterOpen ? 'fixed inset-y-0 left-0 top-14 z-[980] block' : 'hidden'
+            } w-80 max-w-[85vw] shrink-0 md:static md:block`}
+          >
+            <AgentCards
+              agents={agents}
+              pins={pins}
+              geofences={geofences}
+              guiderNameById={guiderNameById}
+              isAdmin={isAdmin}
+              selectedAgentId={selectedAgentId}
+              selectedGuiderId={selectedGuiderId}
+              unreadByAgent={unreadByAgent}
+              onSelectAgent={(ag) => {
+                handleSelectAgent(ag);
+                setMobileRosterOpen(false);
+              }}
+              onInspectGuiderTeam={(gId) => {
+                handleInspectGuiderTeam(gId);
+                setMobileRosterOpen(false);
+              }}
+              onOpenChat={handleOpenChat}
+              onOpenPlayback={handleOpenPlayback}
+            />
+          </aside>
+
+          {/* Main Map Workspace */}
+          <main className="relative flex-1 overflow-hidden">
+            {/* Floating Map Action Toolbar */}
+            <div className="absolute left-1/2 top-3 z-[900] flex max-w-[calc(100%-6.5rem)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/10 backdrop-blur-md">
+              {[
+                { key: 'inspect', label: 'Inspect', icon: MousePointer2 },
+                { key: 'dispatch', label: 'Dispatch Pin', icon: MapPin },
+                { key: 'proximity', label: '3 Nearest', icon: Crosshair },
+                { key: 'geofence', label: 'Territory', icon: Pentagon },
+              ].map((tool) => {
+                const Icon = tool.icon;
+                const active = mapMode === tool.key;
+                return (
+                  <button
+                    key={tool.key}
+                    type="button"
+                    onClick={() => {
+                      setMapMode(tool.key);
+                      if (tool.key !== 'proximity') setProximityTarget(null);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? 'bg-[#16A34A] text-white shadow-sm shadow-emerald-600/20'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{tool.label}</span>
+                  </button>
+                );
+              })}
+
+              <div className="mx-0.5 h-5 w-px bg-slate-200" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaybackOpen((o) => !o);
+                  if (!playbackAgentId) {
+                    const fallbackId = selectedAgentId || visibleAgents[0]?.agentId || agents[0]?.agentId;
+                    if (fallbackId) setPlaybackAgentId(fallbackId);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  playbackOpen
+                    ? 'bg-slate-900 text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                <Route className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Playback</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowAssignmentLinks((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  showAssignmentLinks
+                    ? 'border-blue-200 bg-blue-50 text-blue-700'
+                    : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+                title="Toggle visual lines connecting active dispatched pins to assigned agents"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">Links</span>
+              </button>
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssignmentsPanelOpen((o) => {
+                      if (!o) setProximityTarget(null);
+                      return !o;
+                    });
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                    assignmentsPanelOpen || selectedGuiderId
+                      ? 'border-orange-200 bg-orange-50 text-[#C2571A]'
+                      : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                  title="Inspect how Guiders are assigning pins & communicate with Guiders"
+                >
+                  <ClipboardList className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Guiders</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={loadInitialData}
+                title="Refresh Live Snapshot"
+                className="rounded-xl p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Selected Guider Team Scope Banner (Admin) */}
+            {isAdmin && selectedGuiderObj && (
+              <div className="absolute left-1/2 top-16 z-[910] flex -translate-x-1/2 items-center gap-2 rounded-full border border-orange-200 bg-white/95 px-3.5 py-1.5 text-xs text-slate-700 shadow-lg shadow-slate-900/10 backdrop-blur">
+                <span className="h-2 w-2 rounded-full bg-[#C2571A]" />
+                <span className="font-bold text-slate-900">{selectedGuiderObj.name}</span>
+                <span className="text-slate-500">
+                  · {visibleAgents.filter((a) => a.role !== 'guider').length} agents ·{' '}
+                  {visiblePins.filter((p) => p.status === 'assigned' || p.status === 'arrived').length}{' '}
+                  active pins
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleOpenChat(selectedGuiderObj)}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#16A34A] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#15803D]"
+                >
+                  <MessageSquare className="h-3 w-3" />
+                  Chat Guider
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedGuiderId(null)}
+                  className="rounded-full p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                  title="Show all teams"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Mode Helper Banner */}
+            {mapMode !== 'inspect' && (
+              <div
+                className={`pointer-events-none absolute left-1/2 z-[900] -translate-x-1/2 rounded-full border border-emerald-200 bg-white/95 px-4 py-1.5 text-xs font-semibold text-emerald-800 shadow-md shadow-slate-900/10 backdrop-blur ${
+                  isAdmin && selectedGuiderObj ? 'top-28' : 'top-16'
+                }`}
+              >
+                {mapMode === 'dispatch' && 'Click anywhere on the map to dispatch a field pin'}
+                {mapMode === 'proximity' &&
+                  'Click any location on the map to find the 3 nearest agents'}
+                {mapMode === 'geofence' &&
+                  'Use the polygon/rectangle tool at top-right to draw a territory geofence'}
+              </div>
+            )}
+
+            <LiveMap
+              agents={visibleAgents}
+              pins={visiblePins}
+              geofences={visibleGeofences}
+              guiderNameById={guiderNameById}
+              isAdmin={isAdmin}
+              currentUserId={user.id}
+              showAssignmentLinks={showAssignmentLinks}
+              mapMode={mapMode}
+              focusTarget={focusTarget}
+              fitBoundsTarget={fitBoundsTarget}
+              proximityTarget={proximityTarget}
+              nearestAgents={nearestAgents}
+              playbackData={playbackOpen ? playbackData : null}
+              playbackIndex={playbackIndex}
+              onMapClick={handleMapClick}
+              onPolygonDrawn={handlePolygonDrawn}
+              onDeleteGeofence={handleDeleteGeofence}
+              onOpenChat={handleOpenChat}
+              onOpenGuiderChat={handleOpenGuiderChatFromMap}
+              onOpenPlayback={handleOpenPlayback}
+              onCancelPin={handleCancelPin}
+            />
+
+            {/* Admin Guider Assignment & Comms Inspector Drawer */}
+            {isAdmin && !playbackOpen && (
+              <GuiderAssignmentsPanel
+                isOpen={assignmentsPanelOpen}
+                agents={agents}
+                pins={pins}
+                geofences={geofences}
+                selectedGuiderId={selectedGuiderId}
+                unreadByAgent={unreadByAgent}
+                onSelectGuider={handleInspectGuiderTeam}
+                onOpenChat={handleOpenChat}
+                onFocusPin={(pin) => {
+                  if (Number.isFinite(pin.lat) && Number.isFinite(pin.lng)) {
+                    setFocusTarget({ lat: pin.lat, lng: pin.lng, zoom: 16, ts: Date.now() });
+                  }
+                }}
+                onClose={() => setAssignmentsPanelOpen(false)}
+              />
+            )}
+
+            {/* Proximity Finder Results Card */}
+            {!playbackOpen && (
+              <ProximityFinderCard
+                targetPoint={proximityTarget}
+                nearestAgents={nearestAgents}
+                onClear={() => setProximityTarget(null)}
+                onDispatchToAgent={(agentId, coords) =>
+                  setDispatchModal({ open: true, coords, agentId })
+                }
+              />
+            )}
+
+            {/* Route Playback Bottom Control Panel */}
+            {playbackOpen && (
+              <RoutePlaybackPanel
+                agents={agents}
+                selectedAgentId={playbackAgentId}
+                date={playbackDate}
+                playbackData={playbackData}
+                loading={playbackLoading}
+                error={playbackError}
+                currentIndex={playbackIndex}
+                onChangeAgent={setPlaybackAgentId}
+                onChangeDate={setPlaybackDate}
+                onChangeIndex={setPlaybackIndex}
+                onClose={() => {
+                  setPlaybackOpen(false);
+                  setPlaybackData(null);
+                  setPlaybackError('');
+                }}
+              />
+            )}
+          </main>
+        </div>
+      )}
+
+      {/* Global Walkie-Talkie Team Broadcast & Live Incoming Voice Dock (visible across tabs when active) */}
+      {(activeView === 'map' && !playbackOpen) || activeSpeaker || nowPlayingVoice ? (
+        <VoiceBroadcastBar
+          userRole={user.role}
+          agentCount={agents.length}
+          hasSidebar={activeView === 'map'}
+          walkieAutoPlay={walkieAutoPlay}
+          onToggleAutoPlay={() => setWalkieAutoPlay((v) => !v)}
+          activeSpeaker={activeSpeaker}
+          nowPlayingVoice={nowPlayingVoice}
+          onClearNowPlaying={(clipId) =>
+            setNowPlayingVoice((cur) => (!clipId || cur?._id === clipId ? null : cur))
+          }
+          onManualPlayStarted={() =>
+            setNowPlayingVoice((cur) => (cur ? { ...cur, blocked: false } : null))
+          }
+          onOpenSenderChat={(senderId) => {
+            const found = agents.find((a) => a.agentId === senderId);
+            if (found) {
+              handleOpenChat(found);
+            } else if (user.adminContact && user.adminContact.id === senderId) {
+              handleOpenAdminChat();
+            } else if (senderId) {
+              handleOpenChat({
+                agentId: senderId,
+                name: nowPlayingVoice?.senderName || 'Operations',
+                role: nowPlayingVoice?.senderRole || 'admin',
+              });
+            }
+          }}
+        />
+      ) : null}
+
+      {/* Modals & Drawers */}
+      <DispatchPinModal
+        isOpen={dispatchModal.open}
+        coords={dispatchModal.coords}
+        agents={agents}
+        preselectedAgentId={dispatchModal.agentId}
+        onClose={() => setDispatchModal({ open: false, coords: null, agentId: null })}
+        onSubmit={handleDispatchSubmit}
+      />
+
+      <SaveGeofenceModal
+        geometry={drawnGeometry}
+        agents={agents}
+        isAdmin={isAdmin}
+        onClose={() => setDrawnGeometry(null)}
+        onSave={handleSaveGeofence}
+      />
+
+      <ChatDrawer
+        isOpen={Boolean(chatPeer)}
+        peerAgent={chatPeer}
+        currentUser={user}
+        socketConnected={socketConnected}
+        incomingMessage={incomingMessage}
+        peerIsTalking={Boolean(chatPeer && activeSpeaker?.fromUserId === chatPeer.agentId)}
+        walkieAutoPlay={walkieAutoPlay}
+        onToggleAutoPlay={() => setWalkieAutoPlay((v) => !v)}
+        onClose={() => setChatPeer(null)}
+      />
+
+      <LiveVoicePanel
+        isOpen={liveVoiceOpen}
+        onClose={() => setLiveVoiceOpen(false)}
+        onOpen={() => setLiveVoiceOpen(true)}
+        rooms={voiceRoomsList}
+        voiceState={liveVoiceState}
+        currentUserId={user.id}
+        socketConnected={socketConnected}
+        onRefreshRooms={() => getSocket()?.emit('voice_room:list')}
+        onJoinRoom={(roomId) => {
+          stopAutoPlayingVoice();
+          setNowPlayingVoice(null);
+          liveVoiceClientRef.current?.joinRoom(getSocket(), roomId);
+        }}
+        onLeaveRoom={() => liveVoiceClientRef.current?.leaveRoom()}
+        onToggleMute={() => liveVoiceClientRef.current?.toggleMute()}
+        onToggleDeafen={() => liveVoiceClientRef.current?.toggleDeafen()}
+        onTogglePttMode={(enabled) => liveVoiceClientRef.current?.setPttMode(enabled)}
+        onSetPttActive={(active) => liveVoiceClientRef.current?.setPttActive(active)}
+        onTogglePeerLocalMute={(sid) => liveVoiceClientRef.current?.togglePeerLocalMute(sid)}
+        onResumeAudio={() => liveVoiceClientRef.current?.resumeAllAudio()}
+        onClearError={() => liveVoiceClientRef.current?.clearError()}
+      />
+
+      <ProfileModal
+        isOpen={profileOpen}
+        user={user}
+        onClose={() => setProfileOpen(false)}
+        onProfileUpdated={updateUser}
+      />
+    </div>
+  );
+}

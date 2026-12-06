@@ -1,0 +1,372 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import * as SecureStore from 'expo-secure-store';
+import {
+  apiRequest,
+  getToken,
+  saveToken,
+  setMobileUnauthorizedHandler,
+} from '../services/api';
+import { connectMobileSocket, disconnectMobileSocket } from '../services/socket';
+import {
+  registerFcmPushToken,
+  presentLocalAlert,
+  subscribeFcmTokenRotation,
+} from '../services/notifications';
+import { setActiveQueueUserId, stopBackgroundTracking } from '../services/locationTask';
+import { clearQueuedLocationsForOtherUsers } from '../services/offlineQueue';
+import { playMobileVoiceUrl, stopMobileVoicePlayback } from '../services/voiceService';
+
+const CACHED_USER_KEY = 'jgm_agent_cached_user';
+const AuthContext = createContext(null);
+
+async function saveCachedUser(userObj) {
+  try {
+    if (userObj) {
+      await SecureStore.setItemAsync(CACHED_USER_KEY, JSON.stringify(userObj));
+    } else {
+      await SecureStore.deleteItemAsync(CACHED_USER_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function getCachedUser() {
+  try {
+    const raw = await SecureStore.getItemAsync(CACHED_USER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function AuthProvider({ children }) {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [latestPinEvent, setLatestPinEvent] = useState(null);
+  const [latestChatEvent, setLatestChatEvent] = useState(null);
+  const [walkieAutoPlay, setWalkieAutoPlay] = useState(true);
+  const walkieAutoPlayRef = useRef(true);
+  const [activeSpeaker, setActiveSpeaker] = useState(null);
+  const [nowPlayingVoice, setNowPlayingVoice] = useState(null);
+
+  const pinListenersRef = useRef(new Set());
+  const chatListenersRef = useRef(new Set());
+  const loggingOutRef = useRef(false);
+
+  const subscribePinEvents = useCallback((fn) => {
+    pinListenersRef.current.add(fn);
+    return () => pinListenersRef.current.delete(fn);
+  }, []);
+
+  const subscribeChatEvents = useCallback((fn) => {
+    chatListenersRef.current.add(fn);
+    return () => chatListenersRef.current.delete(fn);
+  }, []);
+
+  const logout = useCallback(async ({ skipServerLogout = false } = {}) => {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    try {
+      await stopMobileVoicePlayback().catch(() => {});
+      await stopBackgroundTracking({ drainAll: !skipServerLogout }).catch(() => {});
+      if (!skipServerLogout) {
+        await apiRequest('/api/auth/logout', { method: 'POST', timeoutMs: 5000 }).catch(() => {});
+      }
+      disconnectMobileSocket();
+      setActiveQueueUserId(null);
+      await saveToken(null).catch(() => {});
+      await saveCachedUser(null).catch(() => {});
+    } finally {
+      setActiveSpeaker(null);
+      setNowPlayingVoice(null);
+      setLatestPinEvent(null);
+      setLatestChatEvent(null);
+      setUser(null);
+      loggingOutRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    setMobileUnauthorizedHandler(() => {
+      logout({ skipServerLogout: true });
+    });
+    return () => setMobileUnauthorizedHandler(null);
+  }, [logout]);
+
+  useEffect(() => {
+    walkieAutoPlayRef.current = walkieAutoPlay;
+    if (!walkieAutoPlay) {
+      stopMobileVoicePlayback();
+      setNowPlayingVoice(null);
+    }
+  }, [walkieAutoPlay]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [token, cached] = await Promise.all([getToken(), getCachedUser()]);
+        if (!token) {
+          return;
+        }
+
+        // Hydrate cached user immediately so cold start opens without blocking on network RTT
+        const hydratedFromCache = Boolean(cached && cached.role !== 'admin');
+        if (hydratedFromCache && !cancelled) {
+          setActiveQueueUserId(cached.id || null);
+          setUser(cached);
+          setLoading(false);
+        }
+
+        try {
+          const data = await apiRequest('/api/auth/me', { timeoutMs: 8000 });
+          if (cancelled) return;
+          if (data.user?.role === 'admin') {
+            await stopBackgroundTracking({ drainAll: false }).catch(() => {});
+            setActiveQueueUserId(null);
+            await saveToken(null);
+            await saveCachedUser(null);
+            setUser(null);
+          } else {
+            setActiveQueueUserId(data.user?.id || null);
+            setUser(data.user);
+            await saveCachedUser(data.user);
+          }
+        } catch (err) {
+          if (cancelled) return;
+          if (err?.status === 401 || err?.status === 403) {
+            // Token expired/revoked — stop background GPS and clear credentials
+            await stopBackgroundTracking({ drainAll: false }).catch(() => {});
+            setActiveQueueUserId(null);
+            await saveToken(null);
+            await saveCachedUser(null);
+            setUser(null);
+          } else if (!hydratedFromCache && cached && cached.role !== 'admin') {
+            setActiveQueueUserId(cached.id || null);
+            setUser(cached);
+          }
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const userId = user?.id || null;
+
+  useEffect(() => {
+    if (!userId) return undefined;
+
+    let cancelled = false;
+    let activeSocket = null;
+    registerFcmPushToken();
+    const tokenSub = subscribeFcmTokenRotation();
+
+    const notifyPin = (evt) => {
+      setLatestPinEvent(evt);
+      pinListenersRef.current.forEach((cb) => {
+        try {
+          cb(evt);
+        } catch {
+          // ignore
+        }
+      });
+    };
+
+    const notifyChat = (msg) => {
+      setLatestChatEvent(msg);
+      chatListenersRef.current.forEach((cb) => {
+        try {
+          cb(msg);
+        } catch {
+          // ignore
+        }
+      });
+    };
+
+    const handlePinDispatched = (pin) => {
+      notifyPin({ type: 'dispatched', pin, ts: Date.now() });
+      presentLocalAlert(
+        `New Field Pin: ${pin.title}`,
+        pin.address || pin.notes || 'Open JGM FieldForce to navigate and check in.',
+        { type: 'PIN_DISPATCHED', pinId: pin._id }
+      );
+    };
+
+    const handlePinUpdated = (pin) => {
+      notifyPin({ type: 'updated', pin, ts: Date.now() });
+    };
+
+    const handleChatMessage = (msg) => {
+      notifyChat(msg);
+      if (msg.senderId !== userId && msg.type !== 'voice') {
+        presentLocalAlert(`Message from ${msg.senderName || 'Operations'}`, msg.text, {
+          type: 'CHAT_MESSAGE',
+          senderId: msg.senderId,
+        });
+      }
+    };
+
+    const handleVoiceTalking = (payload) => {
+      if (!payload?.fromUserId || payload.fromUserId === userId) return;
+      if (payload.isTalking) {
+        setActiveSpeaker(payload);
+      } else {
+        setActiveSpeaker((cur) => (cur?.fromUserId === payload.fromUserId ? null : cur));
+      }
+    };
+
+    const handleVoiceClip = (clip) => {
+      if (!clip?.audioUrl || clip.senderId === userId) return;
+      setActiveSpeaker((cur) => (cur?.fromUserId === clip.senderId ? null : cur));
+      notifyChat(clip);
+
+      const title = clip.isBroadcast
+        ? `Team Broadcast from ${clip.senderName || 'Operations'}`
+        : `Voice from ${clip.senderName || 'Operations'}`;
+      presentLocalAlert(title, clip.text || 'Live voice message received', {
+        type: clip.isBroadcast ? 'VOICE_BROADCAST' : 'VOICE_MESSAGE',
+        senderId: clip.senderId,
+      });
+
+      if (walkieAutoPlayRef.current) {
+        setNowPlayingVoice(clip);
+        playMobileVoiceUrl(clip.audioUrl, clip._id, (status) => {
+          if (status.finished) {
+            setNowPlayingVoice((cur) => (cur?._id === clip._id ? null : cur));
+          }
+        });
+      }
+    };
+
+    const handleDisconnect = () => {
+      setActiveSpeaker(null);
+    };
+
+    const handleConnectError = (err) => {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('invalid or expired') || msg.includes('inactive') || msg.includes('required')) {
+        logout({ skipServerLogout: true });
+      }
+    };
+
+    connectMobileSocket()
+      .then((sock) => {
+        if (!sock) return;
+        if (cancelled) {
+          disconnectMobileSocket(sock);
+          return;
+        }
+        activeSocket = sock;
+
+        sock.on('agent:pin_dispatched', handlePinDispatched);
+        sock.on('agent:pin_updated', handlePinUpdated);
+        sock.on('chat:message', handleChatMessage);
+        sock.on('voice:talking', handleVoiceTalking);
+        sock.on('voice:clip', handleVoiceClip);
+        sock.on('disconnect', handleDisconnect);
+        sock.on('connect_error', handleConnectError);
+      })
+      .catch((err) => {
+        console.warn('[Auth] Socket connection setup error:', err?.message);
+      });
+
+    return () => {
+      cancelled = true;
+      tokenSub?.remove?.();
+      if (activeSocket) {
+        activeSocket.off('agent:pin_dispatched', handlePinDispatched);
+        activeSocket.off('agent:pin_updated', handlePinUpdated);
+        activeSocket.off('chat:message', handleChatMessage);
+        activeSocket.off('voice:talking', handleVoiceTalking);
+        activeSocket.off('voice:clip', handleVoiceClip);
+        activeSocket.off('disconnect', handleDisconnect);
+        activeSocket.off('connect_error', handleConnectError);
+        disconnectMobileSocket(activeSocket);
+      }
+    };
+  }, [userId, logout]);
+
+  async function establishSession(data) {
+    if (data.user?.role === 'admin') {
+      throw new Error(
+        'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.'
+      );
+    }
+    setActiveQueueUserId(data.user?.id || null);
+    clearQueuedLocationsForOtherUsers(data.user?.id);
+    await saveToken(data.token);
+    await saveCachedUser(data.user);
+    setLatestPinEvent(null);
+    setLatestChatEvent(null);
+    setUser(data.user);
+    return data.user;
+  }
+
+  async function login(email, password) {
+    const data = await apiRequest('/api/auth/login', {
+      method: 'POST',
+      body: { email, password },
+    });
+    return establishSession(data);
+  }
+
+  async function requestOtp(identifier) {
+    return apiRequest('/api/auth/otp/request', {
+      method: 'POST',
+      body: { identifier, phone: identifier, client: 'mobile' },
+    });
+  }
+
+  async function verifyOtp(identifier, otp) {
+    const data = await apiRequest('/api/auth/otp/verify', {
+      method: 'POST',
+      body: { identifier, phone: identifier, otp, client: 'mobile' },
+    });
+    return establishSession(data);
+  }
+
+  async function updateUser(nextUser) {
+    if (!nextUser) return;
+    setUser(nextUser);
+    await saveCachedUser(nextUser);
+  }
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        login,
+        requestOtp,
+        verifyOtp,
+        logout,
+        updateUser,
+        latestPinEvent,
+        latestChatEvent,
+        subscribePinEvents,
+        subscribeChatEvents,
+        walkieAutoPlay,
+        setWalkieAutoPlay,
+        activeSpeaker,
+        nowPlayingVoice,
+        clearNowPlayingVoice: () => {
+          stopMobileVoicePlayback();
+          setNowPlayingVoice(null);
+        },
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}
