@@ -116,35 +116,56 @@ function MainTabs() {
 function RootNavigator({ fontsReady }) {
   const { user, loading } = useAuth();
   const [splashVisible, setSplashVisible] = useState(true);
+  const [navReady, setNavReady] = useState(false);
   const appTranslateY = useRef(new Animated.Value(12)).current;
   const authOpacity = useRef(new Animated.Value(1)).current;
   const prevAuthStateRef = useRef(Boolean(user));
+  const handledNotifIdRef = useRef(null);
+  const pendingNotifRef = useRef(null);
+  const userId = user?.id || null;
+
+  const dispatchNotificationRoute = useCallback((response) => {
+    const id = response?.notification?.request?.identifier || null;
+    if (id && handledNotifIdRef.current === id) return;
+    if (!navigationRef.isReady()) {
+      pendingNotifRef.current = response;
+      return;
+    }
+    if (id) handledNotifIdRef.current = id;
+    pendingNotifRef.current = null;
+    const data = response?.notification?.request?.content?.data || {};
+    if (data.type === 'PIN_DISPATCHED' || data.type === 'PIN_CANCELLED' || data.pinId) {
+      navigationRef.navigate('Pins');
+    } else if (
+      data.type === 'CHAT_MESSAGE' ||
+      data.type === 'VOICE_MESSAGE' ||
+      data.type === 'VOICE_BROADCAST'
+    ) {
+      navigationRef.navigate('Chat');
+    }
+  }, []);
 
   useEffect(() => {
-    if (!user) return undefined;
-    const handleResponse = (response) => {
-      const data = response?.notification?.request?.content?.data || {};
-      if (!navigationRef.isReady()) return;
-      if (data.type === 'PIN_DISPATCHED' || data.type === 'PIN_CANCELLED' || data.pinId) {
-        navigationRef.navigate('Pins');
-      } else if (
-        data.type === 'CHAT_MESSAGE' ||
-        data.type === 'VOICE_MESSAGE' ||
-        data.type === 'VOICE_BROADCAST'
-      ) {
-        navigationRef.navigate('Chat');
-      }
-    };
+    if (!userId) {
+      pendingNotifRef.current = null;
+      return undefined;
+    }
 
-    const sub = Notifications.addNotificationResponseReceivedListener(handleResponse);
+    const sub = Notifications.addNotificationResponseReceivedListener(dispatchNotificationRoute);
     Notifications.getLastNotificationResponseAsync()
       .then((last) => {
-        if (last) handleResponse(last);
+        if (last) dispatchNotificationRoute(last);
       })
       .catch(() => {});
 
     return () => sub.remove();
-  }, [user]);
+  }, [userId, dispatchNotificationRoute]);
+
+  useEffect(() => {
+    if (userId && navReady && pendingNotifRef.current) {
+      dispatchNotificationRoute(pendingNotifRef.current);
+    }
+  }, [userId, navReady, dispatchNotificationRoute]);
 
   useEffect(() => {
     const isSignedIn = Boolean(user);
@@ -184,7 +205,7 @@ function RootNavigator({ fontsReady }) {
             { opacity: authOpacity, transform: [{ translateY: appTranslateY }] },
           ]}
         >
-          <NavigationContainer ref={navigationRef}>
+          <NavigationContainer ref={navigationRef} onReady={() => setNavReady(true)}>
             {user ? <MainTabs /> : <LoginScreen />}
           </NavigationContainer>
         </Animated.View>

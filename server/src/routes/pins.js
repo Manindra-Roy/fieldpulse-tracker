@@ -8,7 +8,7 @@ const { uploadPhoto, verifyImageBuffer } = require('../middleware/upload');
 const { uploadCheckInPhoto } = require('../config/cloudinary');
 const { sendPushToUser } = require('../services/fcmService');
 const { telemetryEngine } = require('../services/telemetryEngine');
-const { getISTDateString } = require('../utils/istDate');
+const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { haversineMeters, isValidLatLng } = require('../utils/geo');
 
 const router = express.Router();
@@ -82,8 +82,13 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
     const numLat = Number(lat);
     const numLng = Number(lng);
 
-    if (!agentId || !title || !isValidLatLng(numLat, numLng)) {
-      return res.status(400).json({ error: 'agentId, title, and valid lat/lng are required' });
+    if (
+      typeof agentId !== 'string' ||
+      !mongoose.Types.ObjectId.isValid(agentId) ||
+      !title ||
+      !isValidLatLng(numLat, numLng)
+    ) {
+      return res.status(400).json({ error: 'Valid agentId, title, and lat/lng are required' });
     }
 
     const agent = await User.findById(agentId).lean();
@@ -330,12 +335,19 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
       return res.status(409).json({ error: 'Visit has already been completed or updated' });
     }
 
-    // Increment visitsCompleted in today's DailySummary and live RAM
+    // Increment visitsCompleted in active DailySummary (supports overnight IST shifts) and live RAM
     const todayIST = getISTDateString();
-    await DailySummary.findOneAndUpdate(
+    const yesterdayIST = getYesterdayISTDateString();
+    const updatedToday = await DailySummary.findOneAndUpdate(
       { agentId: pin.agentId, date: todayIST },
       { $inc: { visitsCompleted: 1 } }
     );
+    if (!updatedToday) {
+      await DailySummary.findOneAndUpdate(
+        { agentId: pin.agentId, date: yesterdayIST, 'punchIn.time': { $ne: null }, 'punchOut.time': null },
+        { $inc: { visitsCompleted: 1 } }
+      );
+    }
     const updatedAgentState = telemetryEngine.incrementVisitsCompleted(pin.agentId.toString(), 1);
 
     const populated = await DispatchedPin.findById(pin._id)
@@ -349,7 +361,9 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
       io.to('admins').emit('guider:pin_updated', populated);
       io.to(`user_${pin.agentId.toString()}`).emit('agent:pin_updated', populated);
       if (updatedAgentState) {
-        io.to(`guider_${pin.guiderId.toString()}`).emit('guider:agent_moved', updatedAgentState);
+        if (updatedAgentState.guiderId) {
+          io.to(`guider_${updatedAgentState.guiderId}`).emit('guider:agent_moved', updatedAgentState);
+        }
         io.to('admins').emit('guider:agent_moved', updatedAgentState);
       }
     }
@@ -360,26 +374,39 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
   }
 });
 
-// PATCH /api/pins/:id/cancel (Guider or Admin cancels a pin)
+// PATCH /api/pins/:id/cancel (Guider or Admin cancels a pin atomically)
 router.patch('/:id/cancel', authenticate, authorize('admin', 'guider'), async (req, res, next) => {
   try {
-    const pin = await DispatchedPin.findById(req.params.id);
-    if (!pin) {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid pin ID' });
+    }
+    const existing = await DispatchedPin.findById(req.params.id).select('guiderId status').lean();
+    if (!existing) {
       return res.status(404).json({ error: 'Pin not found' });
     }
-    if (req.user.role === 'guider' && pin.guiderId.toString() !== req.user.id) {
+    if (req.user.role === 'guider' && existing.guiderId.toString() !== req.user.id) {
       return res.status(403).json({ error: 'Cannot cancel pins from another team' });
     }
-    if (pin.status === 'completed' || pin.status === 'cancelled') {
-      return res.status(400).json({ error: `Pin is already ${pin.status}` });
+    if (existing.status === 'completed' || existing.status === 'cancelled') {
+      return res.status(400).json({ error: `Pin is already ${existing.status}` });
     }
 
-    pin.status = 'cancelled';
-    pin.cancelledAt = new Date();
+    const cancelUpdate = {
+      status: 'cancelled',
+      cancelledAt: new Date(),
+    };
     if (req.body?.remarks) {
-      pin.remarks = String(req.body.remarks).trim();
+      cancelUpdate.remarks = String(req.body.remarks).trim();
     }
-    await pin.save();
+
+    const pin = await DispatchedPin.findOneAndUpdate(
+      { _id: req.params.id, status: { $in: ['assigned', 'arrived'] } },
+      { $set: cancelUpdate },
+      { new: true }
+    );
+    if (!pin) {
+      return res.status(409).json({ error: 'Pin was already completed or cancelled' });
+    }
 
     const populated = await DispatchedPin.findById(pin._id)
       .populate('agentId', 'name phone employeeCode role')

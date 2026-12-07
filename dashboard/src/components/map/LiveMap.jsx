@@ -47,7 +47,7 @@ function createAgentIcon(agent) {
   const isBreached = (agent.breachedGeofenceIds || []).length > 0;
   const isGuider = agent.role === 'guider';
   let bg = '#64748b'; // offline / punched_out
-  if (agent.status === 'active') bg = '#10b981';
+  if (agent.status === 'active' || agent.status === 'online') bg = '#10b981';
   else if (agent.status === 'idle') bg = '#f59e0b';
   if (isBreached) bg = '#ef4444';
 
@@ -276,7 +276,9 @@ export default function LiveMap({
         </Polyline>
       ))}
 
-      <ProximityMapOverlay targetPoint={proximityTarget} nearestAgents={nearestAgents} />
+      {!playbackData && (
+        <ProximityMapOverlay targetPoint={proximityTarget} nearestAgents={nearestAgents} />
+      )}
 
       {playbackData && <PlaybackLayer playbackData={playbackData} currentIndex={playbackIndex} />}
 
@@ -319,7 +321,7 @@ export default function LiveMap({
                     </div>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                        ag.status === 'active'
+                        ag.status === 'active' || ag.status === 'online'
                           ? 'bg-emerald-100 text-emerald-700'
                           : ag.status === 'idle'
                             ? 'bg-amber-100 text-amber-700'

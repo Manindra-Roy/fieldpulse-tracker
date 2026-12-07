@@ -1,6 +1,51 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 
+function parseNonNegativeInt(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+const AUTH_CACHE_TTL_MS = parseNonNegativeInt(process.env.AUTH_CACHE_TTL_MS, 60000);
+const MAX_AUTH_CACHE_SIZE = 1000;
+const USER_AUTH_SELECT = 'name email phone employeeCode avatarUrl role guiderId tokenVersion isActive';
+
+// Bounded short-TTL auth user cache: Map<userId, { user, expiresAt }>
+const authUserCache = new Map();
+
+function getCachedAuthUser(userId) {
+  if (AUTH_CACHE_TTL_MS <= 0) return null;
+  const entry = authUserCache.get(userId);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    authUserCache.delete(userId);
+    return null;
+  }
+  return entry.user;
+}
+
+function setCachedAuthUser(userId, user) {
+  if (AUTH_CACHE_TTL_MS <= 0 || !userId || !user) return;
+  if (authUserCache.size >= MAX_AUTH_CACHE_SIZE && !authUserCache.has(userId)) {
+    const oldestKey = authUserCache.keys().next().value;
+    if (oldestKey) authUserCache.delete(oldestKey);
+  }
+  authUserCache.set(userId, {
+    user,
+    expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+  });
+}
+
+function invalidateAuthUserCache(userId) {
+  if (!userId) return;
+  authUserCache.delete(userId.toString());
+}
+
+function clearAuthUserCache() {
+  authUserCache.clear();
+}
+
 const WEAK_SECRET_PATTERNS = [
   'replace-with',
   'dev-jgm-secret',
@@ -77,13 +122,25 @@ async function authenticate(req, res, next) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
-    const user = await User.findById(payload.sub).lean();
+    const userId = String(payload.sub);
+    const tokenVersion = Number(payload.tv ?? 0);
+    let user = getCachedAuthUser(userId);
+
+    // Bypass cache on miss or if token carries a newer version (e.g. external password reset)
+    if (!user || tokenVersion > Number(user.tokenVersion || 0)) {
+      user = await User.findById(userId).select(USER_AUTH_SELECT).lean();
+      if (user && user.isActive) {
+        setCachedAuthUser(userId, user);
+      } else {
+        invalidateAuthUserCache(userId);
+      }
+    }
+
     if (!user || !user.isActive) {
       return res.status(401).json({ error: 'Account inactive or not found' });
     }
 
     const expectedVersion = Number(user.tokenVersion || 0);
-    const tokenVersion = Number(payload.tv ?? 0);
     if (tokenVersion !== expectedVersion) {
       return res.status(401).json({ error: 'Session revoked. Please sign in again.' });
     }
@@ -95,6 +152,7 @@ async function authenticate(req, res, next) {
       email: user.email,
       phone: user.phone,
       employeeCode: user.employeeCode,
+      avatarUrl: user.avatarUrl || '',
       role: user.role,
       guiderId: user.guiderId ? user.guiderId.toString() : null,
       tokenVersion: expectedVersion,
@@ -125,4 +183,6 @@ module.exports = {
   verifyToken,
   authenticate,
   authorize,
+  invalidateAuthUserCache,
+  clearAuthUserCache,
 };

@@ -10,7 +10,6 @@ const locationLogSchema = new mongoose.Schema(
     guiderId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      default: null,
     },
     date: {
       type: String,
@@ -27,7 +26,6 @@ const locationLogSchema = new mongoose.Schema(
     },
     accuracy: {
       type: Number,
-      default: null,
     },
     speed: {
       type: Number,
@@ -35,11 +33,9 @@ const locationLogSchema = new mongoose.Schema(
     },
     heading: {
       type: Number,
-      default: null,
     },
     battery: {
       type: Number,
-      default: null,
     },
     recordedAt: {
       type: Date,

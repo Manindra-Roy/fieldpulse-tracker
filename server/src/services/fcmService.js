@@ -1,4 +1,4 @@
-const { admin, isFirebaseReady } = require('../config/firebase');
+const { getMessagingClient, isFirebaseReady } = require('../config/firebase');
 const User = require('../models/User');
 
 /**
@@ -39,7 +39,11 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
       },
     };
 
-    const messageId = await admin.messaging().send(message);
+    const messaging = getMessagingClient();
+    if (!messaging) {
+      return { sent: false, reason: 'firebase_not_configured' };
+    }
+    const messageId = await messaging.send(message);
     return { sent: true, messageId };
   } catch (err) {
     console.warn(`[FCM] Push failed for user ${userId}:`, err.message);
@@ -81,9 +85,13 @@ async function sendPushToUsers(userIds, { title, body, data = {} }) {
     let sentCount = 0;
     const staleUserIds = [];
 
+    const messaging = getMessagingClient();
+    if (!messaging) {
+      return { sentCount: 0 };
+    }
     for (let i = 0; i < validTargets.length; i += 500) {
       const slice = validTargets.slice(i, i + 500);
-      const res = await admin.messaging().sendEachForMulticast({
+      const res = await messaging.sendEachForMulticast({
         tokens: slice.map((u) => u.fcmToken),
         notification: { title, body },
         data: stringData,

@@ -18,29 +18,62 @@ import { formatTimeIST } from '../../utils/formatters';
 import {
   formatVoiceDuration,
   playWalkieChirp,
+  registerVoiceStopHandler,
   startWebVoiceRecording,
   stopAutoPlayingVoice,
 } from '../../utils/voiceRecorder';
 
 let activeBubbleAudioEl = null;
 
+function stopActiveBubbleAudio() {
+  if (activeBubbleAudioEl) {
+    try {
+      activeBubbleAudioEl.pause();
+    } catch {
+      // ignore
+    }
+    activeBubbleAudioEl = null;
+  }
+}
+
+registerVoiceStopHandler(stopActiveBubbleAudio);
+
 function VoiceBubblePlayer({ msg, isMine }) {
   const audioRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      const el = audioRef.current;
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+        if (activeBubbleAudioEl === el) {
+          activeBubbleAudioEl = null;
+        }
+      }
+    };
+  }, []);
 
   function togglePlay() {
     const el = audioRef.current;
     if (!el) return;
     if (playing) {
       el.pause();
+      if (activeBubbleAudioEl === el) activeBubbleAudioEl = null;
     } else {
       stopAutoPlayingVoice();
       if (activeBubbleAudioEl && activeBubbleAudioEl !== el) {
         activeBubbleAudioEl.pause();
       }
       activeBubbleAudioEl = el;
-      el.play().catch(() => {});
+      el.play().catch(() => {
+        if (activeBubbleAudioEl === el) activeBubbleAudioEl = null;
+      });
     }
   }
 
@@ -104,6 +137,9 @@ function VoiceBubblePlayer({ msg, isMine }) {
         onEnded={() => {
           setPlaying(false);
           setProgress(0);
+          if (activeBubbleAudioEl === audioRef.current) {
+            activeBubbleAudioEl = null;
+          }
         }}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
@@ -153,10 +189,20 @@ export default function ChatDrawer({
     setVoiceError('');
     apiRequest(`/api/messages/${peerAgent.agentId}`)
       .then((data) => {
-        if (!cancelled) setMessages(data.messages || []);
+        if (cancelled) return;
+        const fetched = Array.isArray(data.messages) ? data.messages : [];
+        setMessages((prev) => {
+          if (prev.length === 0) return fetched;
+          const byId = new Map();
+          for (const m of fetched) byId.set(m._id, m);
+          for (const m of prev) byId.set(m._id, m);
+          return Array.from(byId.values()).sort(
+            (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+          );
+        });
       })
       .catch(() => {
-        if (!cancelled) setMessages([]);
+        if (!cancelled) setMessages((prev) => prev);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -207,22 +253,11 @@ export default function ChatDrawer({
         talkingPeerRef.current = null;
       }
       setRecording(false);
+      setSendingVoice(false);
       setElapsedSec(0);
+      stopActiveBubbleAudio();
     };
   }, [peerAgent?.agentId, isOpen]);
-
-  useEffect(() => {
-    if (!incomingMessage || !peerAgent) return;
-    const isThisThread =
-      incomingMessage.senderId === peerAgent.agentId ||
-      incomingMessage.recipientId === peerAgent.agentId;
-    if (!isThisThread) return;
-
-    setMessages((prev) => {
-      if (prev.some((m) => m._id === incomingMessage._id)) return prev;
-      return [...prev, incomingMessage];
-    });
-  }, [incomingMessage, peerAgent]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -332,8 +367,8 @@ export default function ChatDrawer({
       }
     } finally {
       isSendingVoiceRef.current = false;
+      setSendingVoice(false);
       if (sessionTokenRef.current === startToken) {
-        setSendingVoice(false);
         setElapsedSec(0);
       }
     }
@@ -351,20 +386,26 @@ export default function ChatDrawer({
     e.preventDefault();
     const trimmed = text.trim();
     if (!trimmed || sending) return;
+    const startToken = sessionTokenRef.current;
+    const targetPeerId = peerAgent.agentId;
     setSending(true);
     setVoiceError('');
     try {
       const data = await apiRequest('/api/messages', {
         method: 'POST',
-        body: { recipientId: peerAgent.agentId, text: trimmed },
+        body: { recipientId: targetPeerId, text: trimmed },
       });
-      setMessages((prev) => {
-        if (prev.some((m) => m._id === data.message._id)) return prev;
-        return [...prev, data.message];
-      });
-      setText('');
+      if (sessionTokenRef.current === startToken) {
+        setMessages((prev) => {
+          if (prev.some((m) => m._id === data.message._id)) return prev;
+          return [...prev, data.message];
+        });
+        setText('');
+      }
     } catch (err) {
-      setVoiceError(err.message || 'Failed to send message');
+      if (sessionTokenRef.current === startToken) {
+        setVoiceError(err.message || 'Failed to send message');
+      }
     } finally {
       setSending(false);
     }

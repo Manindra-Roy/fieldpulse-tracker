@@ -49,10 +49,28 @@ export function AuthProvider({ children }) {
   const walkieAutoPlayRef = useRef(true);
   const [activeSpeaker, setActiveSpeaker] = useState(null);
   const [nowPlayingVoice, setNowPlayingVoice] = useState(null);
+  const [socketVersion, setSocketVersion] = useState(0);
 
   const pinListenersRef = useRef(new Set());
   const chatListenersRef = useRef(new Set());
+  const beforeLogoutHooksRef = useRef(new Set());
+  const isLiveVoiceActiveCheckRef = useRef(null);
   const loggingOutRef = useRef(false);
+  const sessionEpochRef = useRef(0);
+
+  const registerBeforeLogoutHook = useCallback((fn) => {
+    if (typeof fn !== 'function') return () => {};
+    beforeLogoutHooksRef.current.add(fn);
+    return () => beforeLogoutHooksRef.current.delete(fn);
+  }, []);
+
+  const setLiveVoiceActiveCheck = useCallback((fn) => {
+    isLiveVoiceActiveCheckRef.current = typeof fn === 'function' ? fn : null;
+  }, []);
+
+  const reconnectSocket = useCallback(() => {
+    setSocketVersion((v) => v + 1);
+  }, []);
 
   const subscribePinEvents = useCallback((fn) => {
     pinListenersRef.current.add(fn);
@@ -67,7 +85,16 @@ export function AuthProvider({ children }) {
   const logout = useCallback(async ({ skipServerLogout = false } = {}) => {
     if (loggingOutRef.current) return;
     loggingOutRef.current = true;
+    sessionEpochRef.current += 1;
     try {
+      // Tear down Live Voice BEFORE draining GPS or disconnecting Socket.io so voice_room:leave emits cleanly
+      for (const hook of beforeLogoutHooksRef.current) {
+        try {
+          hook();
+        } catch {
+          // ignore
+        }
+      }
       await stopMobileVoicePlayback().catch(() => {});
       await stopBackgroundTracking({ drainAll: !skipServerLogout }).catch(() => {});
       if (!skipServerLogout) {
@@ -77,6 +104,7 @@ export function AuthProvider({ children }) {
       setActiveQueueUserId(null);
       await saveToken(null).catch(() => {});
       await saveCachedUser(null).catch(() => {});
+      await SecureStore.deleteItemAsync('jgm_cached_shift_today').catch(() => {});
     } finally {
       setActiveSpeaker(null);
       setNowPlayingVoice(null);
@@ -104,16 +132,17 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     let cancelled = false;
+    const bootEpoch = sessionEpochRef.current;
     (async () => {
       try {
         const [token, cached] = await Promise.all([getToken(), getCachedUser()]);
-        if (!token) {
+        if (!token || cancelled || sessionEpochRef.current !== bootEpoch) {
           return;
         }
 
         // Hydrate cached user immediately so cold start opens without blocking on network RTT
         const hydratedFromCache = Boolean(cached && cached.role !== 'admin');
-        if (hydratedFromCache && !cancelled) {
+        if (hydratedFromCache && !cancelled && sessionEpochRef.current === bootEpoch) {
           setActiveQueueUserId(cached.id || null);
           setUser(cached);
           setLoading(false);
@@ -121,7 +150,7 @@ export function AuthProvider({ children }) {
 
         try {
           const data = await apiRequest('/api/auth/me', { timeoutMs: 8000 });
-          if (cancelled) return;
+          if (cancelled || sessionEpochRef.current !== bootEpoch) return;
           if (data.user?.role === 'admin') {
             await stopBackgroundTracking({ drainAll: false }).catch(() => {});
             setActiveQueueUserId(null);
@@ -134,7 +163,7 @@ export function AuthProvider({ children }) {
             await saveCachedUser(data.user);
           }
         } catch (err) {
-          if (cancelled) return;
+          if (cancelled || sessionEpochRef.current !== bootEpoch) return;
           if (err?.status === 401 || err?.status === 403) {
             // Token expired/revoked — stop background GPS and clear credentials
             await stopBackgroundTracking({ drainAll: false }).catch(() => {});
@@ -148,7 +177,7 @@ export function AuthProvider({ children }) {
           }
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && sessionEpochRef.current === bootEpoch) setLoading(false);
       }
     })();
     return () => {
@@ -233,7 +262,8 @@ export function AuthProvider({ children }) {
         senderId: clip.senderId,
       });
 
-      if (walkieAutoPlayRef.current) {
+      const liveVoiceActive = Boolean(isLiveVoiceActiveCheckRef.current?.());
+      if (walkieAutoPlayRef.current && !liveVoiceActive) {
         setNowPlayingVoice(clip);
         playMobileVoiceUrl(clip.audioUrl, clip._id, (status) => {
           if (status.finished) {
@@ -249,7 +279,12 @@ export function AuthProvider({ children }) {
 
     const handleConnectError = (err) => {
       const msg = String(err?.message || '').toLowerCase();
-      if (msg.includes('invalid or expired') || msg.includes('inactive') || msg.includes('required')) {
+      if (
+        msg.includes('invalid or expired') ||
+        msg.includes('inactive') ||
+        msg.includes('revoked') ||
+        msg.includes('required')
+      ) {
         logout({ skipServerLogout: true });
       }
     };
@@ -289,7 +324,7 @@ export function AuthProvider({ children }) {
         disconnectMobileSocket(activeSocket);
       }
     };
-  }, [userId, logout]);
+  }, [userId, logout, socketVersion]);
 
   async function establishSession(data) {
     if (data.user?.role === 'admin') {
@@ -297,6 +332,7 @@ export function AuthProvider({ children }) {
         'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.'
       );
     }
+    sessionEpochRef.current += 1;
     setActiveQueueUserId(data.user?.id || null);
     clearQueuedLocationsForOtherUsers(data.user?.id);
     await saveToken(data.token);
@@ -310,7 +346,7 @@ export function AuthProvider({ children }) {
   async function login(email, password) {
     const data = await apiRequest('/api/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: { email, password, client: 'mobile' },
     });
     return establishSession(data);
   }
@@ -346,6 +382,9 @@ export function AuthProvider({ children }) {
         verifyOtp,
         logout,
         updateUser,
+        reconnectSocket,
+        registerBeforeLogoutHook,
+        setLiveVoiceActiveCheck,
         latestPinEvent,
         latestChatEvent,
         subscribePinEvents,

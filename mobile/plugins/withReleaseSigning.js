@@ -6,6 +6,11 @@ const { withAppBuildGradle } = require('@expo/config-plugins');
  * instead of signing release builds with debug.keystore.
  */
 module.exports = function withReleaseSigning(config) {
+  // On EAS Cloud, EAS manages production release keystore signing automatically
+  if (process.env.EAS_BUILD === 'true') {
+    return config;
+  }
+
   return withAppBuildGradle(config, (modConfig) => {
     let contents = modConfig.modResults.contents;
     if (contents.includes('release-signing.properties')) {
@@ -37,7 +42,7 @@ if (releaseSigningPropsFile.exists()) {
 
     contents = contents.replace(
       /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig signingConfigs\.debug/,
-      `$1signingConfig (releaseSigningPropsFile.exists() ? signingConfigs.release : signingConfigs.debug)`
+      `$1if (releaseSigningPropsFile.exists()) {\n                signingConfig signingConfigs.release\n            }`
     );
 
     modConfig.modResults.contents = contents;

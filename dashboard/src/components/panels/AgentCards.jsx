@@ -108,7 +108,7 @@ export default function AgentCards({
     return roleFiltered.filter((ag) => {
       if (
         q &&
-        !ag.name.toLowerCase().includes(q) &&
+        !(ag.name || '').toLowerCase().includes(q) &&
         !(ag.employeeCode || '').toLowerCase().includes(q) &&
         !(ag.role || '').toLowerCase().includes(q)
       ) {

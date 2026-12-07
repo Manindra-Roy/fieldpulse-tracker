@@ -42,13 +42,37 @@ function formatISTDateTime(input) {
 }
 
 /**
+ * Validates that a YYYY-MM-DD string is an actual calendar date (rejects 2026-99-99, 2026-02-30, etc.).
+ * @param {string} dateStr
+ * @returns {boolean}
+ */
+function isValidCalendarDateString(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const d = new Date(`${dateStr}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === dateStr;
+}
+
+/**
+ * Returns yesterday's YYYY-MM-DD strictly in Asia/Kolkata timezone (IST).
+ * @param {Date|number|string} [input]
+ * @returns {string}
+ */
+function getYesterdayISTDateString(input = new Date()) {
+  const base = input instanceof Date ? input.getTime() : new Date(input).getTime();
+  const safeMs = Number.isFinite(base) ? base : Date.now();
+  return getISTDateString(safeMs - 24 * 60 * 60 * 1000);
+}
+
+/**
  * Converts a YYYY-MM-DD IST date string into UTC start/end Date bounds.
  * IST is fixed at UTC+05:30 (no DST).
  * @param {string} dateStr
  * @returns {{ start: Date, end: Date }}
  */
 function getISTDayBounds(dateStr) {
-  const safe = /^\d{4}-\d{2}-\d{2}$/.test(dateStr || '') ? dateStr : getISTDateString();
+  const safe = isValidCalendarDateString(dateStr) ? dateStr : getISTDateString();
   const start = new Date(`${safe}T00:00:00.000+05:30`);
   const end = new Date(`${safe}T23:59:59.999+05:30`);
   return { start, end };
@@ -56,6 +80,8 @@ function getISTDayBounds(dateStr) {
 
 module.exports = {
   getISTDateString,
+  getYesterdayISTDateString,
+  isValidCalendarDateString,
   formatISTDateTime,
   getISTDayBounds,
 };

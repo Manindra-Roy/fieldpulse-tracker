@@ -121,6 +121,11 @@ export async function playMobileVoiceUrl(url, playbackId, onStatusChange) {
     return true;
   } catch (err) {
     console.warn('[Voice] Playback error:', err.message);
+    if (activeSound && myToken === playbackToken) {
+      const failedSound = activeSound;
+      activeSound = null;
+      failedSound.unloadAsync().catch(() => {});
+    }
     if (myToken === playbackToken) {
       const cb = activeStatusCallback;
       activeStatusCallback = null;
@@ -180,16 +185,17 @@ export async function startMobileVoiceRecording() {
         await recording.stopAndUnloadAsync();
         const uri = recording.getURI();
         const durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        return { uri, durationSec, mimeType: 'audio/mp4' };
+      } catch (err) {
+        console.warn('[Voice] Stop recording failed:', err.message);
+        return null;
+      } finally {
         await Audio.setAudioModeAsync({
           allowsRecordingIOS: false,
           playsInSilentModeIOS: true,
           shouldDuckAndroid: true,
           playThroughEarpieceAndroid: false,
-        });
-        return { uri, durationSec, mimeType: 'audio/mp4' };
-      } catch (err) {
-        console.warn('[Voice] Stop recording failed:', err.message);
-        return null;
+        }).catch(() => {});
       }
     },
     async cancel() {

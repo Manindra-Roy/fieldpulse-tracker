@@ -16,17 +16,21 @@ module.exports = function withSlimReleaseApk(config) {
       else items.push(entry);
     };
 
-    setProp('reactNativeArchitectures', 'armeabi-v7a,arm64-v8a');
+    // Keep emulator x86_64 builds working when EXPO_SLIM_APK=false
+    if (process.env.EXPO_SLIM_APK !== 'false') {
+      setProp('reactNativeArchitectures', 'armeabi-v7a,arm64-v8a');
+    }
     setProp('expo.useLegacyPackaging', 'true');
     return modConfig;
   });
 
   config = withAppBuildGradle(config, (modConfig) => {
     let contents = modConfig.modResults.contents;
+    // Scope ARM-only abiFilters to release builds so debug builds still install on x86_64 emulators
     if (!contents.includes('abiFilters')) {
       contents = contents.replace(
-        /(defaultConfig\s*\{[\s\S]*?versionName\s+["'][^"']+["'])/,
-        `$1\n        ndk {\n            abiFilters "arm64-v8a", "armeabi-v7a"\n        }`
+        /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
+        `$1\n            ndk {\n                abiFilters "arm64-v8a", "armeabi-v7a"\n            }`
       );
     }
     modConfig.modResults.contents = contents;

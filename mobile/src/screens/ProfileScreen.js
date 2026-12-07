@@ -67,7 +67,7 @@ function SettingsRow({ icon, iconBg, iconColor, title, subtitle, right, onPress,
 }
 
 export default function ProfileScreen({ navigation }) {
-  const { user, logout, updateUser, walkieAutoPlay, setWalkieAutoPlay } = useAuth();
+  const { user, logout, updateUser, reconnectSocket, walkieAutoPlay, setWalkieAutoPlay } = useAuth();
   const insets = useSafeAreaInsets();
   const topInset = Math.max(insets.top, 24);
   const [refreshing, setRefreshing] = useState(false);
@@ -100,10 +100,10 @@ export default function ProfileScreen({ navigation }) {
   const appVersion = Constants.expoConfig?.version || '1.0.0';
 
   const loadDiagnostics = useCallback(async () => {
-    setOfflineCount(getQueuedLocationCount());
+    setOfflineCount(getQueuedLocationCount(user?.id));
     const url = await getApiBaseUrl();
     setServerUrl(url);
-  }, []);
+  }, [user?.id]);
 
   const refreshProfile = useCallback(async () => {
     setRefreshing(true);
@@ -112,13 +112,17 @@ export default function ProfileScreen({ navigation }) {
       if (data?.user) {
         await updateUser(data.user);
       }
-    } catch {
+    } catch (err) {
+      if (err?.status === 401 || err?.status === 403) {
+        logout({ skipServerLogout: true });
+        return;
+      }
       // Keep cached user when offline
     } finally {
       await loadDiagnostics();
       setRefreshing(false);
     }
-  }, [loadDiagnostics, updateUser]);
+  }, [loadDiagnostics, updateUser, logout]);
 
   useFocusEffect(
     useCallback(() => {
@@ -279,8 +283,7 @@ export default function ProfileScreen({ navigation }) {
       });
       if (res?.token) {
         await saveToken(res.token);
-        disconnectMobileSocket();
-        connectMobileSocket().catch(() => {});
+        reconnectSocket();
       }
       setPwdOpen(false);
       Alert.alert(
@@ -298,7 +301,7 @@ export default function ProfileScreen({ navigation }) {
     setSyncingQueue(true);
     try {
       const res = await flushOfflineLocationQueue({ drainAll: true });
-      const remaining = getQueuedLocationCount();
+      const remaining = getQueuedLocationCount(user?.id);
       setOfflineCount(remaining);
       const uploaded = res?.flushed || 0;
       if (uploaded > 0) {
@@ -332,8 +335,7 @@ export default function ProfileScreen({ navigation }) {
       const next = await setServerUrlOverride(trimmed);
       setServerUrl(next);
       setServerOpen(false);
-      disconnectMobileSocket();
-      connectMobileSocket().catch(() => {});
+      reconnectSocket();
       Alert.alert(
         'Server Updated',
         `API endpoint set to ${next}. Sign out and back in if switching environments.`
@@ -351,8 +353,7 @@ export default function ProfileScreen({ navigation }) {
       const next = await setServerUrlOverride('');
       setServerUrl(next);
       setServerInput(next);
-      disconnectMobileSocket();
-      connectMobileSocket().catch(() => {});
+      reconnectSocket();
       setServerOpen(false);
     } finally {
       setSavingServer(false);
@@ -379,7 +380,7 @@ export default function ProfileScreen({ navigation }) {
   }
 
   function confirmSignOut() {
-    const queued = getQueuedLocationCount();
+    const queued = getQueuedLocationCount(user?.id);
     const message =
       queued > 0
         ? `You have ${queued} unsynced GPS point${queued === 1 ? '' : 's'}. We will attempt to upload them before signing out (any remaining points stay queued for your account). Continue?`

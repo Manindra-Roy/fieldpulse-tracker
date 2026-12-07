@@ -23,6 +23,7 @@ export default function SlideToShift({
   mode = 'in', // 'in' | 'out'
   theme = 'light', // 'light' | 'dark'
   loading = false,
+  resetNonce = 0,
   onComplete,
   onDragStateChange,
 }) {
@@ -48,7 +49,7 @@ export default function SlideToShift({
   const maxSlide = Math.max(1, trackWidth - THUMB_SIZE - TRACK_PAD * 2);
   maxSlideRef.current = maxSlide;
 
-  // Reset thumb cleanly whenever loading ends or mode switches
+  // Reset thumb cleanly whenever loading ends, mode switches, or parent cancels an action
   useEffect(() => {
     if (!loading) {
       Animated.spring(dragX, {
@@ -58,7 +59,7 @@ export default function SlideToShift({
         useNativeDriver: true,
       }).start();
     }
-  }, [loading, mode, dragX]);
+  }, [loading, mode, resetNonce, dragX]);
 
   // Subtle animated chevron wave hinting slide direction
   useEffect(() => {

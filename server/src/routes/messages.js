@@ -135,18 +135,42 @@ router.get('/:peerId', authenticate, async (req, res, next) => {
   }
 });
 
-// PATCH /api/messages/:peerId/read (Marks live incoming messages in an open thread as read)
+// PATCH /api/messages/:peerId/read (Marks live incoming messages & merged admin broadcasts as read)
 router.patch('/:peerId/read', authenticate, async (req, res, next) => {
   try {
     const { peerId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(peerId)) {
       return res.status(400).json({ error: 'Invalid peerId' });
     }
+    const peer = await User.findById(peerId).select('role guiderId isActive').lean();
+    if (!peer) {
+      return res.status(404).json({ error: 'Chat peer not found' });
+    }
+    if (!canCommunicate(req.user, peer)) {
+      return res.status(403).json({ error: 'Not authorized to access chat with this user' });
+    }
+
     const roomId = buildChatRoomId(req.user.id, peerId);
-    const result = await Message.updateMany(
-      { roomId, recipientId: req.user._id, readAt: null },
-      { $set: { readAt: new Date() } }
-    );
+    const includeAdminBroadcasts =
+      (req.user.role === 'agent' && peer.role === 'guider') ||
+      (req.user.role === 'guider' && peer.role === 'admin');
+    let query = { roomId, recipientId: req.user._id, readAt: null };
+    if (includeAdminBroadcasts) {
+      const adminDocs = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
+      const adminIds = adminDocs.map((a) => a._id);
+      if (adminIds.length > 0) {
+        query = {
+          recipientId: req.user._id,
+          readAt: null,
+          $or: [
+            { roomId },
+            { isBroadcast: true, senderId: { $in: adminIds } },
+          ],
+        };
+      }
+    }
+
+    const result = await Message.updateMany(query, { $set: { readAt: new Date() } });
     return res.json({ markedRead: result.modifiedCount || 0 });
   } catch (err) {
     return next(err);

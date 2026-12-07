@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Image,
   KeyboardAvoidingView,
   Linking,
@@ -31,9 +32,10 @@ const CATEGORY_PRESETS = ['Dealer', 'Retailer', 'Contractor', 'Distributor'];
 const OUTCOME_PRESETS = ['Order Taken', 'Interested', 'Follow-Up', 'Not Available'];
 
 export default function CheckInScreen({ route, navigation }) {
-  const { latestPinEvent } = useAuth();
+  const { subscribePinEvents } = useAuth();
   const routePin = route?.params?.pin;
   const [pin, setPin] = useState(routePin || null);
+  const [gpsRetryNonce, setGpsRetryNonce] = useState(0);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
@@ -53,19 +55,23 @@ export default function CheckInScreen({ route, navigation }) {
   const [materialsGiven, setMaterialsGiven] = useState('');
   const [remarks, setRemarks] = useState('');
 
-  // Reset all screen state whenever navigated to a different Pin (e.g. from MapScreen)
+  // Reset screen state on different pin, or sync status updates when re-opening same pin
+  const prevPinIdRef = useRef(routePin?._id || null);
   useEffect(() => {
     if (!routePin?._id) return;
     setPin(routePin);
-    setCapturedUri(null);
-    setDistanceMeters(null);
-    setLeadName('');
-    setLeadPhone('');
-    setCategory('Dealer');
-    setOutcome('Interested');
-    setMaterialsGiven('');
-    setRemarks('');
-  }, [routePin?._id]);
+    if (prevPinIdRef.current !== routePin._id) {
+      prevPinIdRef.current = routePin._id;
+      setCapturedUri(null);
+      setDistanceMeters(null);
+      setLeadName('');
+      setLeadPhone('');
+      setCategory('Dealer');
+      setOutcome('Interested');
+      setMaterialsGiven('');
+      setRemarks('');
+    }
+  }, [routePin?._id, routePin?.status, routePin?.updatedAt]);
 
   // Recover photo if Android killed RN Activity while native camera was open (low-RAM OEMs)
   useEffect(() => {
@@ -80,12 +86,25 @@ export default function CheckInScreen({ route, navigation }) {
       .catch(() => {});
   }, []);
 
-  // Sync live pin updates (e.g. if Guider cancels pin while this screen is open)
+  // Subscribe to real-time pin updates (avoids stale latestPinEvent reverting arrived -> assigned)
   useEffect(() => {
-    if (pin?._id && latestPinEvent?.pin?._id === pin._id) {
-      setPin(latestPinEvent.pin);
-    }
-  }, [latestPinEvent, pin?._id]);
+    if (!pin?._id) return undefined;
+    return subscribePinEvents((evt) => {
+      if (evt?.pin?._id === pin._id) {
+        setPin(evt.pin);
+      }
+    });
+  }, [subscribePinEvents, pin?._id]);
+
+  // Auto-restart GPS watcher if user turns on Location Services from Android Quick Settings
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        setGpsRetryNonce((n) => n + 1);
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     if (!pin || !Number.isFinite(pin.lat) || !Number.isFinite(pin.lng)) return undefined;
@@ -141,7 +160,7 @@ export default function CheckInScreen({ route, navigation }) {
       cancelled = true;
       if (sub) sub.remove();
     };
-  }, [pin?.lat, pin?.lng]);
+  }, [pin?.lat, pin?.lng, gpsRetryNonce]);
 
   async function compressAndStorePhoto(rawUri) {
     // Compress photo via expo-image-manipulator per AGENTS.md Rule 5 (width: 1024, compress: 0.65)

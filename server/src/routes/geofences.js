@@ -1,12 +1,24 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const turf = require('@turf/turf');
 const Geofence = require('../models/Geofence');
 const User = require('../models/User');
 const { authenticate, authorize } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 
 const router = express.Router();
+
+let turfValidators = null;
+function getTurfValidators() {
+  if (!turfValidators) {
+    const areaMod = require('@turf/area');
+    const kinksMod = require('@turf/kinks');
+    turfValidators = {
+      area: areaMod.area || areaMod.default,
+      kinks: kinksMod.kinks || kinksMod.default,
+    };
+  }
+  return turfValidators;
+}
 
 function normalizePolygonGeometry(geometry) {
   if (!geometry || geometry.type !== 'Polygon' || !Array.isArray(geometry.coordinates)) {
@@ -39,8 +51,9 @@ function normalizePolygonGeometry(geometry) {
   };
 
   try {
-    if (turf.area(poly) <= 0) return null;
-    const kinks = turf.kinks(poly);
+    const { area, kinks: findKinks } = getTurfValidators();
+    if (area(poly) <= 0) return null;
+    const kinks = findKinks(poly);
     if (kinks?.features?.length > 0) return null;
   } catch {
     return null;
@@ -98,6 +111,12 @@ router.get('/', authenticate, authorize('admin', 'guider', 'agent'), async (req,
       }
       if (req.user.role === 'guider' && req.query.mine !== 'true') {
         orClauses.push({ guiderId: req.user._id });
+        const teamAgents = await User.find({ role: 'agent', guiderId: req.user._id, isActive: true })
+          .select('_id')
+          .lean();
+        if (teamAgents.length > 0) {
+          orClauses.push({ assignedAgentIds: { $in: teamAgents.map((a) => a._id) } });
+        }
       } else if (req.user.role === 'agent' && req.user.guiderId) {
         orClauses.push({ guiderId: req.user.guiderId, assignedAgentIds: { $size: 0 } });
       }
@@ -139,7 +158,19 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
       return res.status(403).json({ error: agentCheck.error });
     }
 
-    const ownerGuiderId = req.user.role === 'admin' && guiderId ? guiderId : req.user._id;
+    let ownerGuiderId = req.user._id;
+    let ownerRole = req.user.role;
+    if (req.user.role === 'admin' && guiderId) {
+      if (typeof guiderId !== 'string' || !mongoose.Types.ObjectId.isValid(guiderId)) {
+        return res.status(400).json({ error: 'Invalid guiderId' });
+      }
+      const owner = await User.findById(guiderId).select('role isActive').lean();
+      if (!owner || !owner.isActive || !['admin', 'guider'].includes(owner.role)) {
+        return res.status(400).json({ error: 'Geofence owner must be an active Admin or Guider' });
+      }
+      ownerGuiderId = owner._id;
+      ownerRole = owner.role;
+    }
 
     const geofence = await Geofence.create({
       name: String(name).trim(),
@@ -154,7 +185,7 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
     await telemetryEngine.reloadGeofences();
 
     const populated = await Geofence.findById(geofence._id)
-      .populate('guiderId', 'name email')
+      .populate('guiderId', 'name email role')
       .populate('assignedAgentIds', 'name email employeeCode role')
       .lean();
 
@@ -162,7 +193,11 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
     if (io) {
       const eventPayload = { action: 'created', geofence: populated };
       io.to('admins').emit('guider:geofence_updated', eventPayload);
-      io.to(`guider_${ownerGuiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      if (ownerRole === 'admin') {
+        io.to('all_guiders').emit('guider:geofence_updated', eventPayload);
+      } else {
+        io.to(`guider_${ownerGuiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      }
     }
 
     return res.status(201).json({ geofence: populated });
@@ -209,7 +244,7 @@ router.put('/:id', authenticate, authorize('admin', 'guider'), async (req, res, 
     await telemetryEngine.reloadGeofences();
 
     const populated = await Geofence.findById(existing._id)
-      .populate('guiderId', 'name email')
+      .populate('guiderId', 'name email role')
       .populate('assignedAgentIds', 'name email employeeCode role')
       .lean();
 
@@ -217,7 +252,11 @@ router.put('/:id', authenticate, authorize('admin', 'guider'), async (req, res, 
     if (io) {
       const eventPayload = { action: 'updated', geofence: populated };
       io.to('admins').emit('guider:geofence_updated', eventPayload);
-      io.to(`guider_${existing.guiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      if (populated?.guiderId?.role === 'admin') {
+        io.to('all_guiders').emit('guider:geofence_updated', eventPayload);
+      } else {
+        io.to(`guider_${existing.guiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      }
     }
 
     return res.json({ geofence: populated });
@@ -237,6 +276,7 @@ router.delete('/:id', authenticate, authorize('admin', 'guider'), async (req, re
       return res.status(403).json({ error: 'Cannot delete geofences belonging to another guider' });
     }
 
+    const ownerDoc = await User.findById(existing.guiderId).select('role').lean();
     await Geofence.findByIdAndDelete(req.params.id);
     await telemetryEngine.reloadGeofences();
 
@@ -244,7 +284,11 @@ router.delete('/:id', authenticate, authorize('admin', 'guider'), async (req, re
     if (io) {
       const eventPayload = { action: 'deleted', geofenceId: req.params.id };
       io.to('admins').emit('guider:geofence_updated', eventPayload);
-      io.to(`guider_${existing.guiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      if (ownerDoc?.role === 'admin') {
+        io.to('all_guiders').emit('guider:geofence_updated', eventPayload);
+      } else {
+        io.to(`guider_${existing.guiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+      }
     }
 
     return res.json({ success: true });

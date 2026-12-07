@@ -113,7 +113,7 @@ const server = http.createServer(app);
 const io = new SocketIOServer(server, {
   cors: corsOptions,
   pingTimeout: 25000,
-  pingInterval: 30000,
+  pingInterval: 45000, // 45s keepalive saves ~33% idle wakeups & mobile battery
   maxHttpBufferSize: 1e5, // 100 KB max socket frame (protects RAM)
   perMessageDeflate: false, // saves ~100 KB RAM per connected socket
 });
@@ -173,10 +173,13 @@ app.use(
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
-// Sanitize query strings against MongoDB operator injection ($ne, $gt, etc.)
+// Sanitize query strings and JSON bodies against MongoDB operator injection ($ne, $gt, etc.)
 app.use((req, _res, next) => {
   if (req.query && typeof req.query === 'object') {
     req.query = stripMongoOperators(req.query);
+  }
+  if (req.body && typeof req.body === 'object') {
+    req.body = stripMongoOperators(req.body);
   }
   return next();
 });

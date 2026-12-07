@@ -4,7 +4,7 @@ const DailySummary = require('../models/DailySummary');
 const LocationLog = require('../models/LocationLog');
 const DispatchedPin = require('../models/DispatchedPin');
 const { authenticate, authorize } = require('../middleware/auth');
-const { getISTDateString } = require('../utils/istDate');
+const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { isValidLatLng } = require('../utils/geo');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { computeRoadSnappedKm } = require('../services/osrmService');
@@ -13,10 +13,28 @@ const router = express.Router();
 const punchInInFlight = new Set();
 const punchOutInFlight = new Set();
 
-function parseOptionalFiniteNumber(val) {
+function parseOptionalNonNegativeNumber(val) {
   if (val === undefined || val === null || val === '') return null;
   const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+async function findActiveShiftSummary(agentId, todayIST) {
+  const todaySummary = await DailySummary.findOne({ agentId, date: todayIST });
+  if (todaySummary) {
+    return { summary: todaySummary, shiftDate: todayIST };
+  }
+  const yesterdayIST = getYesterdayISTDateString();
+  const overnight = await DailySummary.findOne({
+    agentId,
+    date: yesterdayIST,
+    'punchIn.time': { $ne: null },
+    'punchOut.time': null,
+  });
+  if (overnight) {
+    return { summary: overnight, shiftDate: yesterdayIST };
+  }
+  return { summary: null, shiftDate: todayIST };
 }
 
 // POST /api/attendance/punch-in
@@ -30,8 +48,8 @@ router.post('/punch-in', authenticate, authorize('agent', 'guider'), async (req,
   try {
     const lat = Number(req.body?.lat);
     const lng = Number(req.body?.lng);
-    const accuracy = parseOptionalFiniteNumber(req.body?.accuracy);
-    const battery = parseOptionalFiniteNumber(req.body?.battery);
+    const accuracy = parseOptionalNonNegativeNumber(req.body?.accuracy);
+    const battery = parseOptionalNonNegativeNumber(req.body?.battery);
     const address = req.body?.address ? String(req.body.address).trim() : '';
 
     if (!isValidLatLng(lat, lng)) {
@@ -42,11 +60,15 @@ router.post('/punch-in', authenticate, authorize('agent', 'guider'), async (req,
     const now = new Date();
     const nowMs = now.getTime();
 
-    let summary = await DailySummary.findOne({ agentId: req.user._id, date: todayIST });
+    let { summary } = await findActiveShiftSummary(req.user._id, todayIST);
 
     if (summary && summary.punchIn?.time && !summary.punchOut?.time) {
-      // Already punched in — ensure RAM state is active and return idempotently
-      const agentState = telemetryEngine.registerPunchIn(req.user, summary);
+      // Already punched in — return existing live RAM state without clobbering unflushed telemetry
+      const existingRam = telemetryEngine.activeAgents.get(req.user.id);
+      const agentState =
+        existingRam && existingRam.date === summary.date
+          ? telemetryEngine.serializeAgentState(existingRam)
+          : telemetryEngine.registerPunchIn(req.user, summary);
       return res.json({
         alreadyPunchedIn: true,
         summary,
@@ -94,18 +116,18 @@ router.post('/punch-in', authenticate, authorize('agent', 'guider'), async (req,
       throw upsertErr;
     }
 
-    // Record initial LocationLog point
-    await LocationLog.create({
+    // Record initial LocationLog point (omit null fields to minimize Atlas storage)
+    const punchInLog = {
       agentId: req.user._id,
-      guiderId: req.user.guiderId || null,
       date: todayIST,
-      lat,
-      lng,
-      accuracy,
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
       speed: 0,
-      battery: battery !== null ? Math.max(0, Math.min(100, Math.round(battery))) : null,
       recordedAt: now,
-    });
+    };
+    if (accuracy !== null) punchInLog.accuracy = Number(accuracy.toFixed(1));
+    if (battery !== null) punchInLog.battery = Math.max(0, Math.min(100, Math.round(battery)));
+    await LocationLog.create(punchInLog);
 
     const agentState = telemetryEngine.registerPunchIn(req.user, summary);
     const io = req.app.get('io');
@@ -141,8 +163,8 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
   try {
     const lat = Number(req.body?.lat);
     const lng = Number(req.body?.lng);
-    const accuracy = parseOptionalFiniteNumber(req.body?.accuracy);
-    const battery = parseOptionalFiniteNumber(req.body?.battery);
+    const accuracy = parseOptionalNonNegativeNumber(req.body?.accuracy);
+    const battery = parseOptionalNonNegativeNumber(req.body?.battery);
     const address = req.body?.address ? String(req.body.address).trim() : '';
 
     if (!isValidLatLng(lat, lng)) {
@@ -184,18 +206,18 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
     // Flush any pending buffered GPS points for this agent before OSRM road-snapping
     await telemetryEngine.flushAgentLocations(req.user.id);
 
-    // Record final punch-out GPS point
-    await LocationLog.create({
+    // Record final punch-out GPS point (omit null fields to minimize Atlas storage)
+    const punchOutLog = {
       agentId: req.user._id,
-      guiderId: req.user.guiderId || null,
       date: shiftDate,
-      lat,
-      lng,
-      accuracy,
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
       speed: 0,
-      battery: battery !== null ? Math.max(0, Math.min(100, Math.round(battery))) : null,
       recordedAt: now,
-    });
+    };
+    if (accuracy !== null) punchOutLog.accuracy = Number(accuracy.toFixed(1));
+    if (battery !== null) punchOutLog.battery = Math.max(0, Math.min(100, Math.round(battery)));
+    await LocationLog.create(punchOutLog);
 
     const liveDistanceMeters = Math.max(
       summary.liveDistanceMeters || 0,
@@ -268,17 +290,25 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
   }
 });
 
-// GET /api/attendance/today
+// GET /api/attendance/today (also recognizes an unclosed overnight shift from yesterday IST)
 router.get('/today', authenticate, async (req, res, next) => {
   try {
     const todayIST = getISTDateString();
-    const [summary, pinStats] = await Promise.all([
+    const yesterdayIST = getYesterdayISTDateString();
+    const [todaySummary, overnightSummary, pinStats] = await Promise.all([
       DailySummary.findOne({ agentId: req.user._id, date: todayIST }).lean(),
+      DailySummary.findOne({
+        agentId: req.user._id,
+        date: yesterdayIST,
+        'punchIn.time': { $ne: null },
+        'punchOut.time': null,
+      }).lean(),
       DispatchedPin.aggregate([
         { $match: { agentId: req.user._id, date: todayIST } },
         { $group: { _id: '$status', count: { $sum: 1 } } },
       ]),
     ]);
+    const summary = todaySummary || overnightSummary || null;
 
     const ramState = telemetryEngine.activeAgents.get(req.user.id);
     const liveDistanceMeters = Math.max(

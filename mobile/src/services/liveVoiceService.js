@@ -75,9 +75,12 @@ export class MobileLiveVoiceClient {
     this.error = '';
 
     this.statsTimer = null;
+    this.pollingStats = false;
     this.lastVoiceTs = 0;
     this.boundHandlers = null;
     this.appStateSub = null;
+    this.joinSeq = 0;
+    this.destroyed = false;
   }
 
   emitSnapshot() {
@@ -150,8 +153,9 @@ export class MobileLiveVoiceClient {
     };
 
     const onDisconnect = () => {
-      if (this.roomId) {
-        this.lastRoomId = this.roomId;
+      if (this.roomId || this.status === 'connecting') {
+        if (this.roomId) this.lastRoomId = this.roomId;
+        this.joinSeq += 1;
         this.error = 'Network disconnected. Rejoin the voice channel once back online.';
         this.cleanupLocalAndPeers();
         this.emitSnapshot();
@@ -272,7 +276,7 @@ export class MobileLiveVoiceClient {
   startStatsPolling() {
     this.stopStatsPolling();
     this.statsTimer = setInterval(async () => {
-      if (!this.roomId) return;
+      if (!this.roomId || this.pollingStats) return;
       if (this.isEffectivelyMuted()) {
         if (this.speaking) {
           this.speaking = false;
@@ -290,10 +294,18 @@ export class MobileLiveVoiceClient {
       }
 
       const firstEntry = this.peers.values().next().value;
-      if (!firstEntry?.pc?.getStats) return;
+      if (!firstEntry?.pc?.getStats) {
+        if (this.speaking) {
+          this.speaking = false;
+          this.syncSpeakingState(false);
+        }
+        return;
+      }
 
+      this.pollingStats = true;
       try {
         const report = await firstEntry.pc.getStats();
+        if (!this.roomId || this.isEffectivelyMuted()) return;
         let maxLevel = 0;
         const inspect = (stat) => {
           if (!stat) return;
@@ -318,6 +330,8 @@ export class MobileLiveVoiceClient {
         }
       } catch {
         // ignore transient stats error
+      } finally {
+        this.pollingStats = false;
       }
     }, 280);
   }
@@ -342,6 +356,7 @@ export class MobileLiveVoiceClient {
   }
 
   async joinRoom(socket, roomId) {
+    if (this.destroyed) return false;
     if (!socket || !socket.connected) {
       this.error = 'Socket offline. Wait for connection before joining live voice.';
       this.emitSnapshot();
@@ -353,32 +368,62 @@ export class MobileLiveVoiceClient {
       return true;
     }
 
-    if (this.roomId) {
+    if (this.roomId || this.status === 'connecting') {
       this.leaveRoom();
     }
 
+    const mySeq = ++this.joinSeq;
     this.status = 'connecting';
     this.error = '';
     this.emitSnapshot();
 
+    const releaseStream = (s) => {
+      if (!s) return;
+      for (const track of s.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        s.release?.();
+      } catch {
+        // ignore
+      }
+    };
+
     try {
       await stopMobileVoicePlayback().catch(() => {});
       await ensureMicPermission();
-      const { mediaDevices } = getWebRTC();
+      if (this.destroyed || this.joinSeq !== mySeq) return false;
 
+      const { mediaDevices } = getWebRTC();
       const stream = await mediaDevices.getUserMedia({
         audio: true,
         video: false,
       });
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        releaseStream(stream);
+        return false;
+      }
+      if (this.localStream && this.localStream !== stream) {
+        releaseStream(this.localStream);
+      }
       this.localStream = stream;
 
       await setNativeAudioRoute(true, this.speakerOn);
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        this.cleanupLocalAndPeers();
+        return false;
+      }
 
+      let timedOut = false;
       const res = await new Promise((resolve) => {
-        const timeout = setTimeout(
-          () => resolve({ ok: false, error: 'Timed out connecting to voice channel' }),
-          10000
-        );
+        const timeout = setTimeout(() => {
+          timedOut = true;
+          resolve({ ok: false, error: 'Timed out connecting to voice channel' });
+        }, 10000);
         socket.emit(
           'voice_room:join',
           {
@@ -388,12 +433,28 @@ export class MobileLiveVoiceClient {
           },
           (ack) => {
             clearTimeout(timeout);
+            if (timedOut || this.destroyed || this.joinSeq !== mySeq) {
+              if (ack?.ok && socket.connected) {
+                socket.emit('voice_room:leave');
+              }
+              return;
+            }
             resolve(ack || { ok: false, error: 'No response from voice server' });
           }
         );
       });
 
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        if (res?.ok && socket.connected) {
+          socket.emit('voice_room:leave');
+        }
+        return false;
+      }
+
       if (!res?.ok) {
+        if (timedOut && socket.connected) {
+          socket.emit('voice_room:leave');
+        }
         throw new Error(res?.error || 'Could not join voice channel');
       }
 
@@ -429,6 +490,9 @@ export class MobileLiveVoiceClient {
 
       return true;
     } catch (err) {
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        return false;
+      }
       this.error = err?.message || 'Could not start live voice session';
       this.cleanupLocalAndPeers();
       this.emitSnapshot();
@@ -488,10 +552,14 @@ export class MobileLiveVoiceClient {
     pc.addEventListener('connectionstatechange', () => {
       entry.connState = pc.connectionState || 'connecting';
       if (pc.connectionState === 'failed') {
-        try {
-          pc.restartIce?.();
-        } catch {
-          // ignore
+        const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
+        if (shouldInitiate && !entry.restartingIce) {
+          entry.restartingIce = true;
+          this.createOfferForPeer(remoteSocketId, { iceRestart: true })
+            .catch(() => {})
+            .finally(() => {
+              entry.restartingIce = false;
+            });
         }
       }
       this.emitSnapshot();
@@ -509,11 +577,12 @@ export class MobileLiveVoiceClient {
     return entry;
   }
 
-  async createOfferForPeer(remoteSocketId) {
+  async createOfferForPeer(remoteSocketId, { iceRestart = false } = {}) {
     const entry = this.getOrCreatePeer(remoteSocketId);
     const offer = await entry.pc.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: false,
+      ...(iceRestart ? { iceRestart: true } : {}),
     });
     await entry.pc.setLocalDescription(offer);
     const desc = entry.pc.localDescription;
@@ -531,6 +600,11 @@ export class MobileLiveVoiceClient {
     const { pc } = entry;
 
     if (type === 'offer' && sdp) {
+      const polite = String(this.selfSocketId || '') < String(fromSocketId);
+      if (pc.signalingState !== 'stable') {
+        if (!polite) return;
+        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
       await this.flushCandidates(entry);
       const answer = await pc.createAnswer();
@@ -607,7 +681,8 @@ export class MobileLiveVoiceClient {
   }
 
   leaveRoom() {
-    if (this.socket && this.roomId) {
+    this.joinSeq += 1;
+    if (this.socket && (this.roomId || this.status === 'connecting')) {
       this.socket.emit('voice_room:leave');
     }
     this.cleanupLocalAndPeers();
@@ -643,7 +718,7 @@ export class MobileLiveVoiceClient {
   setPttMode(enabled) {
     this.pttMode = Boolean(enabled);
     this.pttActive = false;
-    if (this.pttMode && this.deafened) {
+    if (this.pttMode) {
       this.deafened = false;
       this.muted = false;
     }
@@ -655,7 +730,7 @@ export class MobileLiveVoiceClient {
     if (!this.pttMode || !this.roomId) return;
     const next = Boolean(active);
     if (next === this.pttActive) return;
-    if (next && this.deafened) {
+    if (next) {
       this.deafened = false;
       this.muted = false;
     }
@@ -665,6 +740,7 @@ export class MobileLiveVoiceClient {
   }
 
   destroy() {
+    this.destroyed = true;
     this.leaveRoom();
     this.detachSocket();
   }

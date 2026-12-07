@@ -6,7 +6,7 @@ const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || window.location.origin;
 let socketInstance = null;
 let pendingDisconnectTimer = null;
 
-export function connectSocket() {
+export function connectSocket({ forceReconnect = false } = {}) {
   if (pendingDisconnectTimer) {
     clearTimeout(pendingDisconnectTimer);
     pendingDisconnectTimer = null;
@@ -17,7 +17,10 @@ export function connectSocket() {
 
   if (socketInstance) {
     socketInstance.auth = { token };
-    if (!socketInstance.connected) {
+    if (forceReconnect) {
+      socketInstance.disconnect();
+      socketInstance.connect();
+    } else if (!socketInstance.connected) {
       socketInstance.connect();
     }
     return socketInstance;

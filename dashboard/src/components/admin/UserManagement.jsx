@@ -8,6 +8,7 @@ export default function UserManagement({ onUsersChanged }) {
   const { user: currentUser } = useAuth();
   const [users, setUsers] = useState([]);
   const [activeOtps, setActiveOtps] = useState([]);
+  const [otpViewerEnabled, setOtpViewerEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -15,6 +16,7 @@ export default function UserManagement({ onUsersChanged }) {
   const [busyUserId, setBusyUserId] = useState(null);
   const [editingUser, setEditingUser] = useState(null);
   const [editForm, setEditForm] = useState({ name: '', phone: '', employeeCode: '', password: '' });
+  const [editError, setEditError] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [form, setForm] = useState({
     name: '',
@@ -41,8 +43,14 @@ export default function UserManagement({ onUsersChanged }) {
   }, [users, search]);
 
   async function loadActiveOtps() {
+    if (typeof document !== 'undefined' && document.hidden) return;
     try {
       const data = await apiRequest('/api/auth/active-otps');
+      if (data.enabled === false) {
+        setOtpViewerEnabled(false);
+        setActiveOtps([]);
+        return;
+      }
       setActiveOtps(data.otps || []);
     } catch {
       // non-fatal
@@ -55,10 +63,11 @@ export default function UserManagement({ onUsersChanged }) {
     try {
       const [usersData, otpData] = await Promise.all([
         apiRequest('/api/users?includeInactive=true'),
-        apiRequest('/api/auth/active-otps').catch(() => ({ otps: [] })),
+        apiRequest('/api/auth/active-otps').catch(() => ({ otps: [], enabled: false })),
       ]);
       setUsers(usersData.users || []);
       setActiveOtps(otpData.otps || []);
+      setOtpViewerEnabled(Boolean(otpData.enabled));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -68,9 +77,13 @@ export default function UserManagement({ onUsersChanged }) {
 
   useEffect(() => {
     loadUsers();
+  }, []);
+
+  useEffect(() => {
+    if (!otpViewerEnabled) return undefined;
     const timer = setInterval(loadActiveOtps, 10000);
     return () => clearInterval(timer);
-  }, []);
+  }, [otpViewerEnabled]);
 
   const guiders = users.filter((u) => u.role === 'guider' && u.isActive);
 
@@ -150,6 +163,7 @@ export default function UserManagement({ onUsersChanged }) {
 
   function openEditModal(u) {
     setEditingUser(u);
+    setEditError('');
     setEditForm({
       name: u.name || '',
       phone: u.phone || '',
@@ -162,7 +176,7 @@ export default function UserManagement({ onUsersChanged }) {
     e.preventDefault();
     if (!editingUser) return;
     setSavingEdit(true);
-    setError('');
+    setEditError('');
     setNotice('');
     try {
       const payload = {
@@ -178,11 +192,12 @@ export default function UserManagement({ onUsersChanged }) {
         body: payload,
       });
       setEditingUser(null);
+      setEditError('');
       await loadUsers();
       if (onUsersChanged) onUsersChanged();
       setNotice(`Updated details for ${payload.name}.`);
     } catch (err) {
-      setError(err.message);
+      setEditError(err.message || 'Could not update account');
     } finally {
       setSavingEdit(false);
     }
@@ -581,6 +596,11 @@ export default function UserManagement({ onUsersChanged }) {
                   className="mt-1 w-full rounded-xl border border-slate-200 bg-[#F6F8F6] px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-[#16A34A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
                 />
               </div>
+              {editError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                  {editError}
+                </div>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"

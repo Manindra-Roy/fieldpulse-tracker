@@ -144,6 +144,7 @@ export default function LiveVoicePanel({
             onMouseLeave={() => onSetPttActive(false)}
             onTouchStart={() => onSetPttActive(true)}
             onTouchEnd={() => onSetPttActive(false)}
+            onTouchCancel={() => onSetPttActive(false)}
             className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition select-none ${
               voiceState.pttActive
                 ? 'bg-[#16A34A] text-white shadow-md shadow-emerald-600/25'
@@ -443,6 +444,7 @@ export default function LiveVoicePanel({
                 onMouseLeave={() => onSetPttActive(false)}
                 onTouchStart={() => onSetPttActive(true)}
                 onTouchEnd={() => onSetPttActive(false)}
+                onTouchCancel={() => onSetPttActive(false)}
                 className={`mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl py-3 text-xs font-extrabold uppercase tracking-wide transition select-none ${
                   voiceState.pttActive
                     ? 'bg-[#16A34A] text-white shadow-lg shadow-emerald-600/25'
@@ -455,19 +457,21 @@ export default function LiveVoicePanel({
             )}
 
             {/* Primary Controls */}
-            <div className="mt-3 grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={onToggleMute}
-                className={`flex items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-bold transition ${
-                  effectiveMuted
-                    ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
-                    : 'border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50'
-                }`}
-              >
-                {effectiveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                {effectiveMuted ? 'Muted' : 'Mic On'}
-              </button>
+            <div className={`mt-3 grid gap-2 ${voiceState.pttMode ? 'grid-cols-2' : 'grid-cols-3'}`}>
+              {!voiceState.pttMode && (
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-bold transition ${
+                    effectiveMuted
+                      ? 'border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
+                      : 'border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50'
+                  }`}
+                >
+                  {effectiveMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  {effectiveMuted ? 'Muted' : 'Mic On'}
+                </button>
+              )}
 
               <button
                 type="button"

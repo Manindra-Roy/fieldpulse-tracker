@@ -125,7 +125,7 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
       });
       if (res?.token) {
         setAuthToken(res.token);
-        connectSocket();
+        connectSocket({ forceReconnect: true });
       }
       setCurrentPassword('');
       setNewPassword('');

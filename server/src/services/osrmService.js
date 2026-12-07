@@ -1,4 +1,4 @@
-const { downsamplePoints, isValidLatLng } = require('../utils/geo');
+const { downsamplePoints, haversineMeters, isValidLatLng } = require('../utils/geo');
 
 const DEFAULT_OSRM_BASE_URL = 'https://router.project-osrm.org';
 const DEFAULT_OSRM_TIMEOUT_MS = 8000;
@@ -41,7 +41,19 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
     return !Number.isFinite(acc) || acc <= 50;
   });
   const candidatePoints = accuratePoints.length >= 2 ? accuratePoints : validPoints;
-  const sampled = downsamplePoints(candidatePoints, 80);
+  // Deduplicate stationary clusters (<15m) before downsampling so OSRM doesn't waste points on parked stops
+  const movingPoints = [candidatePoints[0]];
+  for (let i = 1; i < candidatePoints.length; i += 1) {
+    const prev = movingPoints[movingPoints.length - 1];
+    const curr = candidatePoints[i];
+    if (
+      i === candidatePoints.length - 1 ||
+      haversineMeters(Number(prev.lat), Number(prev.lng), Number(curr.lat), Number(curr.lng)) >= 15
+    ) {
+      movingPoints.push(curr);
+    }
+  }
+  const sampled = downsamplePoints(movingPoints.length >= 2 ? movingPoints : candidatePoints, 80);
 
   // Build OSRM parameters: lng,lat;lng,lat... with strictly increasing timestamps
   const coordParts = [];
@@ -72,9 +84,10 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
   const baseUrl = (process.env.OSRM_BASE_URL || DEFAULT_OSRM_BASE_URL).replace(/\/+$/, '');
   const timeoutMs = Number(process.env.OSRM_TIMEOUT_MS) || DEFAULT_OSRM_TIMEOUT_MS;
 
+  // gaps=ignore prevents OSRM from splitting & dropping legs across >60s gaps on downsampled multi-hour shifts
   const url =
     `${baseUrl}/match/v1/driving/${coordParts.join(';')}` +
-    `?overview=false&tidy=true&radiuses=${radiusParts.join(';')}&timestamps=${timestampParts.join(';')}`;
+    `?overview=false&gaps=ignore&radiuses=${radiusParts.join(';')}&timestamps=${timestampParts.join(';')}`;
 
   try {
     const response = await fetch(url, {
@@ -109,6 +122,13 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
 
     if (!Number.isFinite(totalMeters) || totalMeters <= 0) {
       throw new Error('OSRM returned zero distance');
+    }
+
+    // Guard against OSRM splitting/dropping legs to an implausibly low distance vs live Haversine
+    if (Number(liveDistanceMeters) > 200 && totalMeters < Number(liveDistanceMeters) * 0.5) {
+      throw new Error(
+        `OSRM distance (${Math.round(totalMeters)}m) implausibly lower than live Haversine (${Math.round(liveDistanceMeters)}m)`
+      );
     }
 
     return {

@@ -83,14 +83,21 @@ export default function ChatScreen({ route }) {
   const recorderRef = useRef(null);
   const timerRef = useRef(null);
   const isMountedRef = useRef(true);
+  const isFocusedRef = useRef(false);
+  const commModeRef = useRef(commMode);
+  const loadReqIdRef = useRef(0);
+  const activePeerIdRef = useRef(null);
   const isStartingVoiceRef = useRef(false);
   const isSendingVoiceRef = useRef(false);
   const talkingPeerRef = useRef(null);
+  commModeRef.current = commMode;
 
   const defaultContact = isGuider ? user?.adminContact : user?.guider;
   const activePeer = isGuider && selectedPeer ? selectedPeer : defaultContact;
   const guiderId = activePeer?.id || (!isGuider ? user?.guiderId : null);
   const guiderName = activePeer?.name || (isGuider ? 'Operations Admin' : 'Your Guider');
+  const activePeerRole = activePeer?.role || (isGuider ? 'admin' : 'guider');
+  activePeerIdRef.current = guiderId;
 
   // For Guiders on mobile, load Admin contact + assigned team agents so they can chat with anyone on their line
   const loadGuiderContacts = useCallback(async () => {
@@ -135,9 +142,15 @@ export default function ChatScreen({ route }) {
 
   const loadMessages = useCallback(async () => {
     if (!guiderId) return;
+    const targetPeerId = guiderId;
+    const reqId = ++loadReqIdRef.current;
     try {
-      const data = await apiRequest(`/api/messages/${guiderId}`);
-      if (isMountedRef.current) {
+      const data = await apiRequest(`/api/messages/${targetPeerId}`);
+      if (
+        isMountedRef.current &&
+        reqId === loadReqIdRef.current &&
+        activePeerIdRef.current === targetPeerId
+      ) {
         setMessages(data.messages || []);
       }
     } catch (err) {
@@ -145,11 +158,17 @@ export default function ChatScreen({ route }) {
     }
   }, [guiderId]);
 
+  useEffect(() => {
+    setMessages([]);
+  }, [guiderId]);
+
   useFocusEffect(
     useCallback(() => {
+      isFocusedRef.current = true;
       loadGuiderContacts();
       loadMessages();
       return () => {
+        isFocusedRef.current = false;
         // Cancel any active voice recording if user leaves the Radio tab
         if (timerRef.current) clearInterval(timerRef.current);
         timerRef.current = null;
@@ -189,10 +208,11 @@ export default function ChatScreen({ route }) {
     if (!guiderId) return undefined;
     return subscribeChatEvents((msg) => {
       if (!msg) return;
+      const showBroadcastHere = !isGuider || activePeerRole === 'admin';
       const belongsHere =
         msg.senderId === guiderId ||
         msg.recipientId === guiderId ||
-        (msg.isBroadcast && msg.recipientId === user?.id);
+        (showBroadcastHere && msg.isBroadcast && msg.recipientId === user?.id);
 
       if (belongsHere) {
         setMessages((prev) => {
@@ -201,7 +221,7 @@ export default function ChatScreen({ route }) {
         });
       }
     });
-  }, [subscribeChatEvents, guiderId, user?.id]);
+  }, [subscribeChatEvents, guiderId, user?.id, isGuider, activePeerRole]);
 
   async function handleSend() {
     const trimmed = text.trim();
@@ -228,6 +248,10 @@ export default function ChatScreen({ route }) {
   }
 
   async function handleStartVoice() {
+    if (voiceState.status === 'connected' || voiceState.status === 'connecting') {
+      setVoiceError('Leave the Live Voice channel before recording a voice note.');
+      return;
+    }
     if (!guiderId || recording || sendingVoice || isStartingVoiceRef.current || isSendingVoiceRef.current) {
       return;
     }
@@ -235,7 +259,7 @@ export default function ChatScreen({ route }) {
     setVoiceError('');
     try {
       const rec = await startMobileVoiceRecording();
-      if (!isMountedRef.current) {
+      if (!isMountedRef.current || !isFocusedRef.current || commModeRef.current !== 'chat') {
         await rec.cancel();
         return;
       }
@@ -331,6 +355,10 @@ export default function ChatScreen({ route }) {
   }, [recording, elapsedSec]);
 
   async function handleTogglePlayVoice(item) {
+    if (voiceState.status === 'connected' || voiceState.status === 'connecting') {
+      setVoiceError('Leave the Live Voice channel before playing voice notes.');
+      return;
+    }
     if (playingId === item._id) {
       await stopMobileVoicePlayback();
       setPlayingId(null);
@@ -368,6 +396,9 @@ export default function ChatScreen({ route }) {
           <SlidingSegment
             selectedKey={commMode}
             onSelect={(key) => {
+              if (key === 'voice' && (recording || recorderRef.current)) {
+                handleCancelVoice();
+              }
               triggerSmoothLayout();
               setCommMode(key);
             }}

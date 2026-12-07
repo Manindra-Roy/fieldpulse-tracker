@@ -68,6 +68,7 @@ export async function apiRequest(path, options = {}) {
       response.status === 401 &&
       unauthorizedHandler &&
       !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/otp/') &&
       !path.startsWith('/api/auth/change-password') &&
       !path.startsWith('/api/auth/me')
     ) {

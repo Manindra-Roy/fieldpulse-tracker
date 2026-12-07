@@ -229,12 +229,27 @@ export default function DashboardPage() {
       hasDisconnectedRef.current = true;
       setSocketConnected(false);
     };
+    const handleConnectError = (err) => {
+      const msg = String(err?.message || '').toLowerCase();
+      if (
+        msg.includes('invalid or expired') ||
+        msg.includes('inactive') ||
+        msg.includes('revoked') ||
+        msg.includes('required')
+      ) {
+        socket.disconnect();
+        logout();
+      }
+    };
 
     const mergeAgentUpdate = (updated) => {
-      if (!updated?.agentId) return;
+      if (!updated?.agentId || updated.role === 'admin') return;
       setAgents((prev) => {
         const idx = prev.findIndex((a) => a.agentId === updated.agentId);
-        if (idx === -1) return [updated, ...prev];
+        if (idx === -1) {
+          if (!updated.name) return prev;
+          return [updated, ...prev];
+        }
         const next = [...prev];
         const prevAgent = next[idx];
         const resetPrevShift = updated.punchedIn || (updated.date && updated.date !== prevAgent.date);
@@ -245,6 +260,15 @@ export default function DashboardPage() {
         };
         return next;
       });
+    };
+
+    const handleAvatarUpdated = (payload) => {
+      if (!payload?.agentId) return;
+      setAgents((prev) =>
+        prev.map((a) =>
+          a.agentId === payload.agentId ? { ...a, avatarUrl: payload.avatarUrl || '' } : a
+        )
+      );
     };
 
     const handleSnapshot = (snapshot) => {
@@ -333,6 +357,16 @@ export default function DashboardPage() {
       if (!payload) return;
       if (payload.action === 'deleted' && payload.geofenceId) {
         setGeofences((prev) => prev.filter((f) => f._id !== payload.geofenceId));
+        setAgents((prev) =>
+          prev.map((ag) =>
+            (ag.breachedGeofenceIds || []).includes(payload.geofenceId)
+              ? {
+                  ...ag,
+                  breachedGeofenceIds: ag.breachedGeofenceIds.filter((id) => id !== payload.geofenceId),
+                }
+              : ag
+          )
+        );
       } else if (payload.geofence?._id) {
         setGeofences((prev) => {
           const idx = prev.findIndex((f) => f._id === payload.geofence._id);
@@ -376,7 +410,9 @@ export default function DashboardPage() {
         setNowPlayingVoice((cur) => (cur?._id === clip._id ? null : cur));
       });
       if (res?.blocked) {
-        setNowPlayingVoice({ ...clip, blocked: true });
+        setNowPlayingVoice((cur) =>
+          cur?._id === clip._id && walkieAutoPlayRef.current ? { ...cur, blocked: true } : cur
+        );
       }
     };
 
@@ -401,8 +437,10 @@ export default function DashboardPage() {
 
     socket.on('connect', handleConnect);
     socket.on('disconnect', handleDisconnect);
+    socket.on('connect_error', handleConnectError);
     socket.on('guider:agents_snapshot', handleSnapshot);
     socket.on('guider:agent_moved', mergeAgentUpdate);
+    socket.on('guider:avatar_updated', handleAvatarUpdated);
     socket.on('guider:agent_punched_in', mergeAgentUpdate);
     socket.on('guider:agent_punched_out', handlePunchedOut);
     socket.on('guider:presence_changed', handlePresenceChanged);
@@ -424,8 +462,10 @@ export default function DashboardPage() {
     return () => {
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
+      socket.off('connect_error', handleConnectError);
       socket.off('guider:agents_snapshot', handleSnapshot);
       socket.off('guider:agent_moved', mergeAgentUpdate);
+      socket.off('guider:avatar_updated', handleAvatarUpdated);
       socket.off('guider:agent_punched_in', mergeAgentUpdate);
       socket.off('guider:agent_punched_out', handlePunchedOut);
       socket.off('guider:presence_changed', handlePresenceChanged);
@@ -442,7 +482,7 @@ export default function DashboardPage() {
       liveVoiceClientRef.current?.detachSocket();
       disconnectSocket({ defer: true });
     };
-  }, [user.id]);
+  }, [user.id, logout]);
 
   // Load route playback whenever playbackAgentId or playbackDate changes
   useEffect(() => {
@@ -602,6 +642,7 @@ export default function DashboardPage() {
   }
 
   function handleMapClick(coords) {
+    if (playbackOpen) return;
     if (mapMode === 'proximity') {
       setAssignmentsPanelOpen(false);
       setProximityTarget(coords);

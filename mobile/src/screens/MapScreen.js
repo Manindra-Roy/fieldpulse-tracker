@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Linking,
   StyleSheet,
   Text,
@@ -66,6 +67,15 @@ const LEAFLET_HTML = `<!doctype html>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
   <script>
     (function() {
+      function postMsg(obj) {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(JSON.stringify(obj));
+        }
+      }
+      if (typeof L === 'undefined') {
+        postMsg({ type: 'MAP_ERROR', reason: 'Leaflet library failed to load' });
+        return;
+      }
       var map = L.map('map', { zoomControl: false }).setView([28.6139, 77.2090], 13);
 
       var tileLayers = {
@@ -93,12 +103,6 @@ const LEAFLET_HTML = `<!doctype html>
       var hasCenteredOnce = false;
       var lastPins = [];
       var lastAgent = null;
-
-      function postMsg(obj) {
-        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
-          window.ReactNativeWebView.postMessage(JSON.stringify(obj));
-        }
-      }
 
       map.on('click', function() {
         postMsg({ type: 'CLEAR_SELECTION' });
@@ -279,8 +283,28 @@ export default function MapScreen({ navigation }) {
   const [geofences, setGeofences] = useState([]);
   const [agentLoc, setAgentLoc] = useState(null);
   const [gpsError, setGpsError] = useState('');
+  const [gpsRetryNonce, setGpsRetryNonce] = useState(0);
   const [selectedPinId, setSelectedPinId] = useState(null);
   const [loading, setLoading] = useState(true);
+
+  // Fail gracefully if external Leaflet CDN hangs instead of spinning forever
+  useEffect(() => {
+    if (mapReady || webViewError) return undefined;
+    const t = setTimeout(() => {
+      setWebViewError(true);
+    }, 15000);
+    return () => clearTimeout(t);
+  }, [mapReady, webViewError, webViewKey]);
+
+  // Recover GPS watcher when Location Services are enabled from Android Quick Settings
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        setGpsRetryNonce((n) => n + 1);
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   const loadMapData = useCallback(async () => {
     try {
@@ -374,7 +398,7 @@ export default function MapScreen({ navigation }) {
         cancelled = true;
         if (sub) sub.remove();
       };
-    }, [])
+    }, [gpsRetryNonce])
   );
 
   // Split agent GPS marker updates from pins/geofences so 4s GPS ticks never flicker markers
@@ -447,6 +471,10 @@ export default function MapScreen({ navigation }) {
       const msg = JSON.parse(event.nativeEvent.data);
       if (msg.type === 'MAP_READY') {
         setMapReady(true);
+        setWebViewError(false);
+      } else if (msg.type === 'MAP_ERROR') {
+        setMapReady(false);
+        setWebViewError(true);
       } else if (msg.type === 'SELECT_PIN' && msg.pinId) {
         setSelectedPinId(msg.pinId);
       } else if (msg.type === 'CLEAR_SELECTION') {
@@ -707,6 +735,7 @@ export default function MapScreen({ navigation }) {
                   navigation.navigate('Pins', {
                     screen: 'CheckIn',
                     params: { pin: selectedPin },
+                    initial: false,
                   })
                 }
               >

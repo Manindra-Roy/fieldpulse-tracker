@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { CircleMarker, Marker, Polyline, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { formatTimeIST } from '../../utils/formatters';
@@ -16,13 +16,25 @@ const playbackCursorIcon = L.divIcon({
 
 export default function PlaybackLayer({ playbackData, currentIndex }) {
   const map = useMap();
-  const points = playbackData?.points || [];
-  const historicalPins = playbackData?.pins || [];
+  const points = useMemo(
+    () =>
+      (playbackData?.points || []).filter(
+        (p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lng)
+      ),
+    [playbackData]
+  );
+  const historicalPins = useMemo(
+    () =>
+      (playbackData?.pins || []).filter(
+        (p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lng)
+      ),
+    [playbackData]
+  );
 
   useEffect(() => {
     const coords = [
       ...points.map((p) => [p.lat, p.lng]),
-      ...historicalPins.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).map((p) => [p.lat, p.lng]),
+      ...historicalPins.map((p) => [p.lat, p.lng]),
     ];
     if (coords.length > 0) {
       const bounds = L.latLngBounds(coords);

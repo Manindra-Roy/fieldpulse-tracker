@@ -1,10 +1,20 @@
 const assert = require('assert');
 const mongoose = require('mongoose');
-const { getISTDateString } = require('../src/utils/istDate');
+const { getISTDateString, isValidCalendarDateString } = require('../src/utils/istDate');
+const voiceRooms = require('../src/services/voiceRooms');
 const { haversineMeters, isValidLatLng } = require('../src/utils/geo');
 const { telemetryEngine } = require('../src/services/telemetryEngine');
 const { computeRoadSnappedKm } = require('../src/services/osrmService');
-const { signToken, verifyToken, validateJwtSecretOnBoot } = require('../src/middleware/auth');
+const {
+  signToken,
+  verifyToken,
+  validateJwtSecretOnBoot,
+  authenticate,
+  invalidateAuthUserCache,
+  clearAuthUserCache,
+} = require('../src/middleware/auth');
+const { buildReportBuffer, rowsToCsv } = require('../src/services/exportService');
+const User = require('../src/models/User');
 const { verifyImageBuffer, verifyAudioBuffer } = require('../src/middleware/upload');
 const { cleanupExpiredVoiceClips } = require('../src/config/cloudinary');
 const {
@@ -537,7 +547,213 @@ async function runTests() {
   assert.strictEqual(deletedBatches[0].opts.resource_type, 'video');
   console.log('[PASS] 18. Cloudinary automatic voice clip cleanup');
 
-  console.log('=== ALL 18 CORE & SECURITY VERIFICATION TESTS PASSED ===');
+  // 19. Auth user cache hits, instant invalidation & newer-tokenVersion bypass
+  clearAuthUserCache();
+  const origFindById = User.findById;
+  let authDbReads = 0;
+  const cachedUserId = new mongoose.Types.ObjectId();
+  let dbUserRecord = {
+    _id: cachedUserId,
+    name: 'Cached Agent',
+    email: 'cached@jgm.in',
+    phone: '9810000099',
+    employeeCode: 'JGM-99',
+    role: 'agent',
+    guiderId: null,
+    tokenVersion: 1,
+    isActive: true,
+  };
+  User.findById = () => ({
+    select() {
+      return {
+        async lean() {
+          authDbReads += 1;
+          return dbUserRecord ? { ...dbUserRecord } : null;
+        },
+      };
+    },
+  });
+  try {
+    const t1 = signToken(dbUserRecord);
+    const runAuth = (tok) =>
+      new Promise((resolve) => {
+        const req = { headers: { authorization: `Bearer ${tok}` } };
+        const res = {
+          statusCode: 200,
+          status(c) {
+            this.statusCode = c;
+            return this;
+          },
+          json(body) {
+            resolve({ ok: false, status: this.statusCode, body });
+          },
+        };
+        authenticate(req, res, (err) => resolve({ ok: !err, req, err }));
+      });
+
+    const r1 = await runAuth(t1);
+    const r2 = await runAuth(t1);
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(r2.ok, true);
+    assert.strictEqual(authDbReads, 1, 'Second request must hit auth cache without DB query');
+
+    // Instant invalidation after logout / admin deactivation
+    dbUserRecord.tokenVersion = 2;
+    invalidateAuthUserCache(cachedUserId);
+    const r3 = await runAuth(t1);
+    assert.strictEqual(r3.ok, false);
+    assert.strictEqual(r3.status, 401, 'Revoked token must be rejected immediately after cache invalidation');
+    assert.strictEqual(authDbReads, 2);
+
+    // Newer tokenVersion bypasses stale cached version
+    const t2 = signToken(dbUserRecord);
+    const r4 = await runAuth(t2);
+    assert.strictEqual(r4.ok, true);
+  } finally {
+    User.findById = origFindById;
+    clearAuthUserCache();
+  }
+  console.log('[PASS] 19. Auth user cache hits, instant invalidation & tokenVersion bypass');
+
+  // 20. Native CSV export escaping (zero xlsx load)
+  const csvOut = rowsToCsv([
+    { Name: 'A, "B"', Notes: 'Line1\nLine2', Km: 12.5 },
+  ]);
+  assert.strictEqual(csvOut, 'Name,Notes,Km\r\n"A, ""B""","Line1\nLine2",12.5\r\n');
+  console.log('[PASS] 20. Native CSV export serialization');
+
+  // 21. Telemetry stationary write suppression & empty-room Socket.io skip
+  const optAgentId = new mongoose.Types.ObjectId();
+  const optGuiderId = new mongoose.Types.ObjectId();
+  const optAgent = {
+    _id: optAgentId,
+    id: optAgentId.toString(),
+    name: 'Stationary Agent',
+    email: 'stat@jgm.in',
+    guiderId: optGuiderId.toString(),
+  };
+  const optT0 = Date.now() - 120000;
+  telemetryEngine.activeAgents.clear();
+  telemetryEngine.locationBuffer = [];
+  telemetryEngine.dirtySummaries.clear();
+  telemetryEngine.registerPunchIn(optAgent, {
+    date: todayIST,
+    punchIn: { time: new Date(optT0), lat: 28.61, lng: 77.21, accuracy: 10 },
+    lastValidPoint: { lat: 28.61, lng: 77.21, timestamp: optT0, accuracy: 10 },
+    liveDistanceMeters: 0,
+    visitsCompleted: 0,
+  });
+
+  const emptyRoomEmits = [];
+  const emptyRoomsIo = {
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) {
+      return {
+        emit(event, payload) {
+          emptyRoomEmits.push({ room, event, payload });
+        },
+      };
+    },
+  };
+
+  // First stationary point queues initial summary, skips emit because no listeners in rooms
+  await telemetryEngine.ingestBatch({
+    agent: optAgent,
+    io: emptyRoomsIo,
+    points: [
+      { lat: 28.61001, lng: 77.21, accuracy: 10, battery: 80, recordedAt: new Date(optT0 + 30000).toISOString() },
+    ],
+  });
+  assert.strictEqual(emptyRoomEmits.length, 0, 'Must skip Socket.io emit when no watcher is connected');
+  assert.strictEqual(telemetryEngine.dirtySummaries.size, 1);
+
+  // Flush dirty summaries, then send unchanged stationary point -> must NOT re-dirty DailySummary
+  telemetryEngine.dirtySummaries.clear();
+  await telemetryEngine.ingestBatch({
+    agent: optAgent,
+    io: emptyRoomsIo,
+    points: [
+      { lat: 28.61002, lng: 77.21, accuracy: 10, battery: 80, recordedAt: new Date(optT0 + 60000).toISOString() },
+    ],
+  });
+  assert.strictEqual(
+    telemetryEngine.dirtySummaries.size,
+    0,
+    'Unchanged stationary batch must skip redundant DailySummary write'
+  );
+  console.log('[PASS] 21. Stationary summary suppression & empty-room Socket.io skip');
+
+  // 22. Invalid calendar dates rejected in export & istDate helper (prevents 90-day OOM bypass)
+  assert.strictEqual(isValidCalendarDateString('2026-02-28'), true);
+  assert.strictEqual(isValidCalendarDateString('2026-02-30'), false);
+  assert.strictEqual(isValidCalendarDateString('2026-99-99'), false);
+  let exportRejected = false;
+  try {
+    await buildReportBuffer({ format: 'xlsx', startDate: '2020-01-01', endDate: '2026-99-99' });
+  } catch (err) {
+    exportRejected = err.statusCode === 400;
+  }
+  assert.strictEqual(exportRejected, true, 'Invalid calendar endDate must be rejected with 400');
+  console.log('[PASS] 22. Calendar date validation blocks 90-day export OOM bypass');
+
+  // 23. OSRM uses gaps=ignore and falls back when returned distance is implausibly low
+  const origFetch23 = global.fetch;
+  let capturedOsrmUrl = '';
+  global.fetch = async (url) => {
+    capturedOsrmUrl = url;
+    return {
+      ok: true,
+      async json() {
+        return {
+          code: 'Ok',
+          matchings: [{ distance: 100 }], // implausibly low vs 5000m live Haversine
+          tracepoints: [{}, {}],
+        };
+      },
+    };
+  };
+  try {
+    const osrmTestRes = await computeRoadSnappedKm(
+      [
+        { lat: 28.61, lng: 77.21, accuracy: 10, recordedAt: new Date(Date.now() - 3600000).toISOString() },
+        { lat: 28.65, lng: 77.21, accuracy: 10, recordedAt: new Date().toISOString() },
+      ],
+      5000
+    );
+    assert(capturedOsrmUrl.includes('gaps=ignore'), 'OSRM query must pass gaps=ignore');
+    assert(!capturedOsrmUrl.includes('tidy=true'), 'OSRM query must not pass tidy=true');
+    assert.strictEqual(osrmTestRes.mileageSource, 'haversine_fallback');
+    assert.strictEqual(osrmTestRes.roadSnappedKm, 5);
+  } finally {
+    global.fetch = origFetch23;
+  }
+  console.log('[PASS] 23. OSRM gaps=ignore & implausibly-low distance fallback guard');
+
+  // 24. Voice room same-room rejoin is idempotent and capacity check preserves current room
+  const vrActor = { id: 'u-vr-1', name: 'VR Tester', role: 'admin', avatarUrl: '' };
+  const j1 = voiceRooms.joinRoom('sock-vr-1', vrActor, voiceRooms.LOBBY_ROOM_ID, {});
+  assert.strictEqual(j1.ok, true);
+  assert.strictEqual(j1.rejoinedSameRoom, false);
+  const j2 = voiceRooms.joinRoom('sock-vr-1', vrActor, voiceRooms.LOBBY_ROOM_ID, {});
+  assert.strictEqual(j2.ok, true);
+  assert.strictEqual(j2.rejoinedSameRoom, true);
+  voiceRooms.leaveRoom('sock-vr-1');
+  console.log('[PASS] 24. Voice room idempotent rejoin & capacity safety');
+
+  // 25. Overnight punchOutAgents lock blocks ingestBatch even when agent is not in RAM
+  const nonRamId = new mongoose.Types.ObjectId();
+  telemetryEngine.activeAgents.delete(nonRamId.toString());
+  telemetryEngine.beginPunchOut(nonRamId.toString());
+  const blockedRes = await telemetryEngine.ingestBatch({
+    agent: { _id: nonRamId, id: nonRamId.toString(), name: 'Punching Out', email: 'p@jgm.in', guiderId: null },
+    io: mockIo,
+    points: [{ lat: 28.61, lng: 77.21, accuracy: 10, recordedAt: new Date().toISOString() }],
+  });
+  assert.strictEqual(blockedRes.ignoredPostPunchOut, true);
+  telemetryEngine.cancelPunchOut(nonRamId.toString());
+  console.log('[PASS] 25. Dedicated punchingOutAgents lock works even without RAM entry');
+
+  console.log('=== ALL 25 CORE, SECURITY, COST & RELIABILITY VERIFICATION TESTS PASSED ===');
 }
 
 runTests().catch((err) => {

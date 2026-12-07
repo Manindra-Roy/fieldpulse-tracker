@@ -366,8 +366,9 @@ export default function LoginScreen() {
       setResendSec(res.resendAfterSec || 30);
       setStep('otp');
     } catch (err) {
-      if (err?.data?.resendAfterSec) {
-        setResendSec(err.data.resendAfterSec);
+      const retrySec = err?.payload?.resendAfterSec ?? err?.data?.resendAfterSec;
+      if (retrySec) {
+        setResendSec(retrySec);
       }
       setSmoothError(err.message || 'Unable to send OTP. Check your connection.');
     } finally {
@@ -477,8 +478,13 @@ export default function LoginScreen() {
                   style={styles.phoneInput}
                   value={formatPhoneSpaced(phoneDigits)}
                   onChangeText={(txt) => {
-                    const digits = txt.replace(/\D/g, '').slice(0, 10);
-                    setPhoneDigits(digits);
+                    let digits = String(txt || '').replace(/\D/g, '');
+                    if (digits.length > 10 && digits.startsWith('91')) {
+                      digits = digits.slice(2);
+                    } else if (digits.length > 10 && digits.startsWith('0')) {
+                      digits = digits.slice(1);
+                    }
+                    setPhoneDigits(digits.slice(0, 10));
                     if (error) setSmoothError('');
                   }}
                   onFocus={() => setPhoneFocused(true)}
@@ -486,7 +492,7 @@ export default function LoginScreen() {
                   placeholder="98765 43210"
                   placeholderTextColor="#9CA3AF"
                   keyboardType="number-pad"
-                  maxLength={11}
+                  maxLength={16}
                   autoComplete="tel"
                   returnKeyType="done"
                   onSubmitEditing={() => {

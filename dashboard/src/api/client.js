@@ -78,6 +78,9 @@ export async function downloadReport({ format = 'xlsx', startDate, endDate, guid
     } catch {
       // ignore
     }
+    if (res.status === 401 && onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
     throw new Error(errMsg);
   }
 

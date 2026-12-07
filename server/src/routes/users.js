@@ -3,10 +3,11 @@ const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const DailySummary = require('../models/DailySummary');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, authorize, invalidateAuthUserCache } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { getISTDateString } = require('../utils/istDate');
 const { evictSocketFromVoiceRoom } = require('../sockets/socketHandler');
+const { invalidateGuiderNameCache } = require('../services/voiceRooms');
 const { normalizeIndianPhone, buildPhoneMatchRegex } = require('../services/otpService');
 
 const router = express.Router();
@@ -94,8 +95,13 @@ async function unassignOrphanedAgents(io, deactivatedGuiderId) {
     { role: 'agent', guiderId: deactivatedGuiderId },
     { $set: { guiderId: null } }
   );
+  await DailySummary.updateMany(
+    { agentId: { $in: orphans.map((o) => o._id) }, date: getISTDateString(), 'punchOut.time': null },
+    { $set: { guiderId: null } }
+  );
   for (const ag of orphans) {
     const updatedStub = { ...ag, guiderId: null };
+    invalidateAuthUserCache(ag._id);
     telemetryEngine.syncUserUpdate(updatedStub);
     await syncUserSocketRooms(io, updatedStub, deactivatedGuiderId.toString());
   }
@@ -274,6 +280,9 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
         if (!mongoose.Types.ObjectId.isValid(guiderId)) {
           return res.status(400).json({ error: 'Invalid guiderId' });
         }
+        if (String(guiderId) === req.params.id) {
+          return res.status(400).json({ error: 'A user cannot be assigned as their own guider' });
+        }
         const guider = await User.findById(guiderId).select('role isActive').lean();
         if (!guider || guider.role !== 'guider' || !guider.isActive) {
           return res.status(400).json({ error: 'Selected guider must be an active Guider account' });
@@ -329,6 +338,8 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
       await unassignOrphanedAgents(io, updated._id);
     }
 
+    invalidateAuthUserCache(updated._id);
+    invalidateGuiderNameCache(updated._id);
     telemetryEngine.syncUserUpdate(updated);
     await syncUserSocketRooms(io, updated, prevGuiderId, {
       forceDisconnect: shouldRevokeSessions,
@@ -365,6 +376,8 @@ router.delete('/:id', authenticate, authorize('admin'), async (req, res, next) =
       await unassignOrphanedAgents(io, deleted._id);
     }
 
+    invalidateAuthUserCache(deleted._id);
+    invalidateGuiderNameCache(deleted._id);
     telemetryEngine.syncUserUpdate(deleted);
     await syncUserSocketRooms(
       io,

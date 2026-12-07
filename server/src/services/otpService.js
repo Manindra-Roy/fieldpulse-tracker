@@ -14,6 +14,8 @@ const REAL_PROVIDERS = new Set(['brevo', 'brevo_email', 'fast2sms', 'msg91', 'tw
 const activeOtps = new Map();
 // Map<phone10, number[]> (request timestamps within PHONE_WINDOW_MS)
 const phoneRequestHistory = new Map();
+// Prevents parallel double-taps from firing multiple SMS/email API calls before cooldownUntil is stored
+const inFlightOtpRequests = new Set();
 
 function isProduction() {
   return process.env.NODE_ENV === 'production';
@@ -366,6 +368,15 @@ async function createAndSendOtp(user, targetOrPhone10) {
     };
   }
 
+  if (inFlightOtpRequests.has(target.key)) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'An OTP request is already being sent. Please wait a moment.',
+      resendAfterSec: 15,
+    };
+  }
+
   // Fail closed early in production before consuming quota if no real provider is configured
   if (isProduction() && !isRealOtpProviderConfigured()) {
     return {
@@ -386,7 +397,13 @@ async function createAndSendOtp(user, targetOrPhone10) {
   }
 
   const otp = String(crypto.randomInt(100000, 1000000));
-  const delivery = await dispatchOtp(user, target, otp);
+  inFlightOtpRequests.add(target.key);
+  let delivery;
+  try {
+    delivery = await dispatchOtp(user, target, otp);
+  } finally {
+    inFlightOtpRequests.delete(target.key);
+  }
 
   if (activeOtps.size >= MAX_ACTIVE_OTPS) {
     const oldestKey = activeOtps.keys().next().value;
@@ -494,6 +511,7 @@ function getActiveOtpsForAdmin() {
 function clearOtpStateForTests() {
   activeOtps.clear();
   phoneRequestHistory.clear();
+  inFlightOtpRequests.clear();
 }
 
 module.exports = {

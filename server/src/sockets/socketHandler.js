@@ -8,8 +8,17 @@ const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice-candidate']);
 
 // Real-time Socket.io presence: Map<userId, { count: number, lastSeen: string }>
 const onlineUserSockets = new Map();
-// Last known socket disconnect/activity timestamp: Map<userId, string>
+// Last known socket disconnect/activity timestamp: Map<userId, string> (bounded to protect RAM)
+const MAX_LAST_ONLINE_SEEN = 2000;
 const lastOnlineSeen = new Map();
+
+function recordLastOnlineSeen(key, iso) {
+  if (lastOnlineSeen.size >= MAX_LAST_ONLINE_SEEN && !lastOnlineSeen.has(key)) {
+    const oldestKey = lastOnlineSeen.keys().next().value;
+    if (oldestKey) lastOnlineSeen.delete(oldestKey);
+  }
+  lastOnlineSeen.set(key, iso);
+}
 
 function isUserOnline(userId) {
   if (!userId) return false;
@@ -30,7 +39,7 @@ function markSocketConnected(io, actor) {
   const prev = onlineUserSockets.get(key);
   const nextCount = (prev?.count || 0) + 1;
   onlineUserSockets.set(key, { count: nextCount, lastSeen: nowIso });
-  lastOnlineSeen.set(key, nowIso);
+  recordLastOnlineSeen(key, nowIso);
 
   if (nextCount === 1 && (actor.role === 'guider' || actor.role === 'agent')) {
     const payload = { agentId: key, role: actor.role, online: true, lastSeen: nowIso };
@@ -48,7 +57,7 @@ function markSocketDisconnected(io, actor) {
   if (!prev) return;
   const nextCount = Math.max(0, prev.count - 1);
   const nowIso = new Date().toISOString();
-  lastOnlineSeen.set(key, nowIso);
+  recordLastOnlineSeen(key, nowIso);
   if (nextCount === 0) {
     onlineUserSockets.delete(key);
     if (actor.role === 'guider' || actor.role === 'agent') {
@@ -166,7 +175,9 @@ function attachSocketHandlers(io) {
         return next(new Error('Invalid or expired socket token'));
       }
 
-      const user = await User.findById(payload.sub).lean();
+      const user = await User.findById(payload.sub)
+        .select('name role avatarUrl guiderId tokenVersion isActive')
+        .lean();
       if (!user || !user.isActive) {
         return next(new Error('Account inactive or not found'));
       }
@@ -348,15 +359,12 @@ function attachSocketHandlers(io) {
         const { roomId, muted = false, deafened = false } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
         const access = await voiceRooms.canJoinRoom(actor, roomId);
+        // Abort if socket disconnected while awaiting DB room access check (prevents ghost room slots)
+        if (!socket.connected) return;
         if (!access.ok) {
           socket.emit('voice_room:error', { error: access.error });
           if (typeof ack === 'function') ack({ ok: false, error: access.error });
           return;
-        }
-
-        const prevRoomId = voiceRooms.getSocketRoomId(socket.id);
-        if (prevRoomId && prevRoomId !== access.roomId) {
-          leaveCurrentVoiceRoom();
         }
 
         const joined = voiceRooms.joinRoom(socket.id, actor, access.roomId, { muted, deafened });
@@ -364,6 +372,17 @@ function attachSocketHandlers(io) {
           socket.emit('voice_room:error', { error: joined.error });
           if (typeof ack === 'function') ack({ ok: false, error: joined.error });
           return;
+        }
+
+        // Notify previous room only AFTER successfully joining target room
+        if (joined.previous?.roomId && joined.previous.roomId !== access.roomId) {
+          socket.leave(`vroom_${joined.previous.roomId}`);
+          io.to(`vroom_${joined.previous.roomId}`).emit('voice_room:peer_left', {
+            roomId: joined.previous.roomId,
+            socketId: socket.id,
+            userId: actor.id,
+          });
+          broadcastVoiceRoomUpdate(io, joined.previous.roomId);
         }
 
         // Notify & disconnect any duplicate session of the same user in this voice room
@@ -385,11 +404,13 @@ function attachSocketHandlers(io) {
 
         socket.join(`vroom_${access.roomId}`);
 
-        // Tell existing peers that a new peer joined (new peer will initiate WebRTC offers)
-        socket.to(`vroom_${access.roomId}`).emit('voice_room:peer_joined', {
-          roomId: access.roomId,
-          participant: joined.participant,
-        });
+        // Tell existing peers that a new peer joined (skip duplicate event on idempotent same-room rejoin)
+        if (!joined.rejoinedSameRoom) {
+          socket.to(`vroom_${access.roomId}`).emit('voice_room:peer_joined', {
+            roomId: access.roomId,
+            participant: joined.participant,
+          });
+        }
 
         const payload = {
           ok: true,

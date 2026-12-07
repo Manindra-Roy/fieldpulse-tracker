@@ -3,6 +3,13 @@
  */
 
 let sharedAudioEl = null;
+const extraStopCallbacks = new Set();
+
+export function registerVoiceStopHandler(fn) {
+  if (typeof fn !== 'function') return () => {};
+  extraStopCallbacks.add(fn);
+  return () => extraStopCallbacks.delete(fn);
+}
 
 export function pickSupportedAudioMimeType() {
   if (typeof MediaRecorder === 'undefined') return '';
@@ -127,12 +134,21 @@ export async function startWebVoiceRecording() {
 export function stopAutoPlayingVoice() {
   if (sharedAudioEl) {
     try {
+      sharedAudioEl.onended = null;
+      sharedAudioEl.onerror = null;
       sharedAudioEl.pause();
       sharedAudioEl.currentTime = 0;
     } catch {
       // ignore
     }
     sharedAudioEl = null;
+  }
+  for (const fn of extraStopCallbacks) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -154,8 +170,11 @@ export async function autoPlayVoiceUrl(url, onEnded) {
   try {
     await audio.play();
     return { ok: true };
-  } catch {
-    return { ok: false, blocked: true };
+  } catch (err) {
+    if (sharedAudioEl !== audio || err?.name === 'AbortError') {
+      return { ok: false, blocked: false, aborted: true };
+    }
+    return { ok: false, blocked: err?.name === 'NotAllowedError' };
   }
 }
 

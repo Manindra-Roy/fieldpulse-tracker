@@ -83,6 +83,8 @@ export class WebLiveVoiceClient {
     this.vadTimer = null;
     this.lastVoiceTs = 0;
     this.boundHandlers = null;
+    this.joinSeq = 0;
+    this.destroyed = false;
   }
 
   emitSnapshot() {
@@ -292,6 +294,9 @@ export class WebLiveVoiceClient {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
       this.vadCtx = new AudioCtx();
+      if (this.vadCtx.state === 'suspended') {
+        this.vadCtx.resume().catch(() => {});
+      }
       this.vadSource = this.vadCtx.createMediaStreamSource(stream);
       this.vadAnalyser = this.vadCtx.createAnalyser();
       this.vadAnalyser.fftSize = 512;
@@ -368,6 +373,7 @@ export class WebLiveVoiceClient {
   }
 
   async joinRoom(socket, roomId) {
+    if (this.destroyed) return false;
     if (!socket || !socket.connected) {
       this.error = 'Realtime socket is offline. Please wait for reconnect.';
       this.emitSnapshot();
@@ -379,24 +385,40 @@ export class WebLiveVoiceClient {
       return true;
     }
 
-    if (this.roomId) {
+    if (this.roomId || this.status === 'connecting') {
       this.leaveRoom(true);
     }
 
+    const mySeq = ++this.joinSeq;
     this.status = 'connecting';
     this.error = '';
     this.autoplayBlocked = false;
     this.emitSnapshot();
 
     try {
-      await this.ensureLocalStream();
+      const stream = await this.ensureLocalStream();
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        if (stream && this.localStream === stream) {
+          this.cleanupLocalAndPeers();
+        } else if (stream) {
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return false;
+      }
       this.applyTrackStates();
 
+      let timedOut = false;
       const res = await new Promise((resolve) => {
-        const timeout = setTimeout(
-          () => resolve({ ok: false, error: 'Timed out joining voice channel' }),
-          10000
-        );
+        const timeout = setTimeout(() => {
+          timedOut = true;
+          resolve({ ok: false, error: 'Timed out joining voice channel' });
+        }, 10000);
         socket.emit(
           'voice_room:join',
           {
@@ -406,12 +428,28 @@ export class WebLiveVoiceClient {
           },
           (ack) => {
             clearTimeout(timeout);
+            if (timedOut || this.destroyed || this.joinSeq !== mySeq) {
+              if (ack?.ok) {
+                socket.emit('voice_room:leave');
+              }
+              return;
+            }
             resolve(ack || { ok: false, error: 'No response from voice server' });
           }
         );
       });
 
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        if (res?.ok) {
+          socket.emit('voice_room:leave');
+        }
+        return false;
+      }
+
       if (!res?.ok) {
+        if (timedOut && socket.connected) {
+          socket.emit('voice_room:leave');
+        }
         throw new Error(res?.error || 'Could not join voice channel');
       }
 
@@ -446,6 +484,9 @@ export class WebLiveVoiceClient {
 
       return true;
     } catch (err) {
+      if (this.destroyed || this.joinSeq !== mySeq) {
+        return false;
+      }
       this.error = err?.message || 'Failed to join live voice channel';
       this.cleanupLocalAndPeers();
       this.emitSnapshot();
@@ -505,10 +546,14 @@ export class WebLiveVoiceClient {
     pc.onconnectionstatechange = () => {
       entry.connState = pc.connectionState;
       if (pc.connectionState === 'failed') {
-        try {
-          pc.restartIce();
-        } catch {
-          // ignore
+        const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
+        if (shouldInitiate && !entry.restartingIce) {
+          entry.restartingIce = true;
+          this.createOfferForPeer(remoteSocketId, { iceRestart: true })
+            .catch(() => {})
+            .finally(() => {
+              entry.restartingIce = false;
+            });
         }
       }
       this.emitSnapshot();
@@ -526,9 +571,12 @@ export class WebLiveVoiceClient {
     return entry;
   }
 
-  async createOfferForPeer(remoteSocketId) {
+  async createOfferForPeer(remoteSocketId, { iceRestart = false } = {}) {
     const entry = this.getOrCreatePeer(remoteSocketId);
-    const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
+    const offer = await entry.pc.createOffer({
+      offerToReceiveAudio: true,
+      ...(iceRestart ? { iceRestart: true } : {}),
+    });
     await entry.pc.setLocalDescription(offer);
     this.socket?.emit('voice_room:signal', {
       targetSocketId: remoteSocketId,
@@ -543,7 +591,12 @@ export class WebLiveVoiceClient {
     const { pc } = entry;
 
     if (type === 'offer' && sdp) {
+      const polite = String(this.selfSocketId || '') < String(fromSocketId);
       if (pc.signalingState !== 'stable') {
+        if (!polite) {
+          // Impolite peer ignores colliding offer so only the polite peer rolls back
+          return;
+        }
         await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
       }
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
@@ -584,6 +637,7 @@ export class WebLiveVoiceClient {
       entry.pc.onicecandidate = null;
       entry.pc.ontrack = null;
       entry.pc.onconnectionstatechange = null;
+      entry.pc.oniceconnectionstatechange = null;
       entry.pc.close();
     } catch {
       // ignore
@@ -626,6 +680,7 @@ export class WebLiveVoiceClient {
   }
 
   leaveRoom(silent = false) {
+    this.joinSeq += 1;
     const wasConnected = Boolean(this.roomId);
     if (this.socket && this.roomId) {
       this.socket.emit('voice_room:leave');
@@ -660,7 +715,7 @@ export class WebLiveVoiceClient {
   setPttMode(enabled) {
     this.pttMode = Boolean(enabled);
     this.pttActive = false;
-    if (this.pttMode && this.deafened) {
+    if (this.pttMode) {
       this.deafened = false;
       this.muted = false;
     }
@@ -672,7 +727,7 @@ export class WebLiveVoiceClient {
     if (!this.pttMode || !this.roomId) return;
     const next = Boolean(active);
     if (next === this.pttActive) return;
-    if (next && this.deafened) {
+    if (next) {
       this.deafened = false;
       this.muted = false;
     }
@@ -682,6 +737,7 @@ export class WebLiveVoiceClient {
   }
 
   destroy() {
+    this.destroyed = true;
     this.leaveRoom(true);
     this.detachSocket();
   }

@@ -27,20 +27,17 @@ const dailySummarySchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
-      index: true,
     },
     guiderId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       default: null,
-      index: true,
     },
     // Strictly YYYY-MM-DD in Asia/Kolkata (IST)
     date: {
       type: String,
       required: true,
       match: /^\d{4}-\d{2}-\d{2}$/,
-      index: true,
     },
     punchIn: {
       type: punchSchema,

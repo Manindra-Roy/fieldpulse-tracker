@@ -1,11 +1,12 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const User = require('../models/User');
-const { authenticate, authorize, signToken } = require('../middleware/auth');
+const { authenticate, authorize, signToken, invalidateAuthUserCache } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { uploadPhoto, verifyImageBuffer } = require('../middleware/upload');
 const { uploadAvatarPhoto, destroyCloudinaryAssetByUrl } = require('../config/cloudinary');
 const { evictSocketFromVoiceRoom } = require('../sockets/socketHandler');
+const { invalidateGuiderNameCache } = require('../services/voiceRooms');
 const {
   normalizeIndianPhone,
   resolveOtpTarget,
@@ -91,7 +92,7 @@ async function formatUserWithGuider(user) {
 // POST /api/auth/login
 router.post('/login', async (req, res, next) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, client } = req.body || {};
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       return res.status(400).json({ error: 'Email and password are required' });
     }
@@ -107,6 +108,18 @@ router.post('/login', async (req, res, next) => {
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
       return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    if (client === 'web' && user.role === 'agent') {
+      return res.status(403).json({
+        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
+      });
+    }
+
+    if (client === 'mobile' && user.role === 'admin') {
+      return res.status(403).json({
+        error: 'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.',
+      });
     }
 
     const token = signToken(user);
@@ -151,6 +164,12 @@ router.post('/otp/request', async (req, res, next) => {
     if (client === 'mobile' && user.role === 'admin') {
       return res.status(403).json({
         error: 'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.',
+      });
+    }
+
+    if (client === 'web' && user.role === 'agent') {
+      return res.status(403).json({
+        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
       });
     }
 
@@ -201,6 +220,12 @@ router.post('/otp/verify', async (req, res, next) => {
       });
     }
 
+    if (client === 'web' && user.role === 'agent') {
+      return res.status(403).json({
+        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
+      });
+    }
+
     const token = signToken(user);
     return res.json({
       token,
@@ -213,7 +238,8 @@ router.post('/otp/verify', async (req, res, next) => {
 
 // GET /api/auth/active-otps (Admin only — view active mobile OTPs when SMS gateway is not configured)
 router.get('/active-otps', authenticate, authorize('admin'), (req, res) => {
-  return res.json({ otps: getActiveOtpsForAdmin() });
+  const enabled = process.env.NODE_ENV !== 'production' && !isRealOtpProviderConfigured();
+  return res.json({ otps: enabled ? getActiveOtpsForAdmin() : [], enabled });
 });
 
 // GET /api/auth/me
@@ -260,6 +286,7 @@ router.post('/logout', authenticate, async (req, res, next) => {
       $set: { fcmToken: null },
       $inc: { tokenVersion: 1 },
     });
+    invalidateAuthUserCache(req.user.id);
     await disconnectUserSockets(req.app.get('io'), req.user.id, 'Signed out');
     return res.json({ success: true });
   } catch (err) {
@@ -308,7 +335,17 @@ router.patch('/profile', authenticate, async (req, res, next) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    invalidateAuthUserCache(req.user.id);
+    invalidateGuiderNameCache(req.user.id);
     telemetryEngine.syncUserUpdate(updated);
+
+    const io = req.app.get('io');
+    if (io && updates.name) {
+      const sockets = await io.in(`user_${updated._id.toString()}`).fetchSockets();
+      for (const s of sockets) {
+        if (s.user) s.user.name = updated.name;
+      }
+    }
     return res.json({ user: await formatUserWithGuider(updated) });
   } catch (err) {
     return next(err);
@@ -343,6 +380,7 @@ router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, r
       destroyCloudinaryAssetByUrl(prevUser.avatarUrl).catch(() => {});
     }
 
+    invalidateAuthUserCache(req.user.id);
     telemetryEngine.syncUserUpdate(updated);
 
     const io = req.app.get('io');
@@ -353,18 +391,22 @@ router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, r
         if (s.user) s.user.avatarUrl = updated.avatarUrl || '';
       }
 
-      const liveState = telemetryEngine.activeAgents.get(uid);
-      const serialized = liveState
-        ? telemetryEngine.serializeAgentState(liveState)
-        : { agentId: uid, avatarUrl: updated.avatarUrl || '' };
-      io.to('admins').emit('guider:agent_moved', serialized);
-      const gId = updated.guiderId?._id
-        ? updated.guiderId._id.toString()
-        : updated.guiderId
-          ? updated.guiderId.toString()
-          : null;
-      if (gId) {
-        io.to(`guider_${gId}`).emit('guider:agent_moved', serialized);
+      if (updated.role !== 'admin') {
+        const liveState = telemetryEngine.activeAgents.get(uid);
+        const gId = updated.guiderId?._id
+          ? updated.guiderId._id.toString()
+          : updated.guiderId
+            ? updated.guiderId.toString()
+            : null;
+        if (liveState) {
+          const serialized = telemetryEngine.serializeAgentState(liveState);
+          io.to('admins').emit('guider:agent_moved', serialized);
+          if (gId) io.to(`guider_${gId}`).emit('guider:agent_moved', serialized);
+        } else {
+          const avatarPayload = { agentId: uid, avatarUrl: updated.avatarUrl || '' };
+          io.to('admins').emit('guider:avatar_updated', avatarPayload);
+          if (gId) io.to(`guider_${gId}`).emit('guider:avatar_updated', avatarPayload);
+        }
       }
     }
 
@@ -395,6 +437,7 @@ router.delete('/avatar', authenticate, async (req, res, next) => {
       destroyCloudinaryAssetByUrl(prevUser.avatarUrl).catch(() => {});
     }
 
+    invalidateAuthUserCache(req.user.id);
     telemetryEngine.syncUserUpdate(updated);
     const io = req.app.get('io');
     if (io) {
@@ -403,18 +446,22 @@ router.delete('/avatar', authenticate, async (req, res, next) => {
       for (const s of sockets) {
         if (s.user) s.user.avatarUrl = '';
       }
-      const liveState = telemetryEngine.activeAgents.get(uid);
-      const serialized = liveState
-        ? telemetryEngine.serializeAgentState(liveState)
-        : { agentId: uid, avatarUrl: '' };
-      io.to('admins').emit('guider:agent_moved', serialized);
-      const gId = updated.guiderId?._id
-        ? updated.guiderId._id.toString()
-        : updated.guiderId
-          ? updated.guiderId.toString()
-          : null;
-      if (gId) {
-        io.to(`guider_${gId}`).emit('guider:agent_moved', serialized);
+      if (updated.role !== 'admin') {
+        const liveState = telemetryEngine.activeAgents.get(uid);
+        const gId = updated.guiderId?._id
+          ? updated.guiderId._id.toString()
+          : updated.guiderId
+            ? updated.guiderId.toString()
+            : null;
+        if (liveState) {
+          const serialized = telemetryEngine.serializeAgentState(liveState);
+          io.to('admins').emit('guider:agent_moved', serialized);
+          if (gId) io.to(`guider_${gId}`).emit('guider:agent_moved', serialized);
+        } else {
+          const avatarPayload = { agentId: uid, avatarUrl: '' };
+          io.to('admins').emit('guider:avatar_updated', avatarPayload);
+          if (gId) io.to(`guider_${gId}`).emit('guider:avatar_updated', avatarPayload);
+        }
       }
     }
 
@@ -452,6 +499,7 @@ router.post('/change-password', authenticate, async (req, res, next) => {
     user.passwordHash = await bcrypt.hash(newPassword, 10);
     user.tokenVersion = Number(user.tokenVersion || 0) + 1;
     await user.save();
+    invalidateAuthUserCache(user._id);
 
     // Disconnect existing sessions and issue a fresh token for the current client
     await disconnectUserSockets(req.app.get('io'), user._id, 'Password changed');

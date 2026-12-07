@@ -1,5 +1,3 @@
-const { v2: cloudinary } = require('cloudinary');
-
 const VOICE_CLEANUP_FOLDERS = ['jgm_fieldforce/voice', 'jgm_fieldforce/voice-broadcasts'];
 const DEFAULT_VOICE_RETENTION_DAYS = 30;
 const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // Once per day
@@ -8,6 +6,7 @@ const INITIAL_CLEANUP_DELAY_MS = 2 * 60 * 1000; // Wait 2 min after boot
 let voiceCleanupStartupTimer = null;
 let voiceCleanupIntervalTimer = null;
 let isCleaningVoice = false;
+let cloudinaryClient = null;
 
 const isCloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_CLOUD_NAME &&
@@ -15,21 +14,28 @@ const isCloudinaryConfigured = Boolean(
     process.env.CLOUDINARY_API_SECRET
 );
 
+function getCloudinary() {
+  if (!cloudinaryClient) {
+    const { v2 } = require('cloudinary');
+    if (isCloudinaryConfigured) {
+      v2.config({
+        cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+        api_key: process.env.CLOUDINARY_API_KEY,
+        api_secret: process.env.CLOUDINARY_API_SECRET,
+        secure: true,
+      });
+    }
+    cloudinaryClient = v2;
+  }
+  return cloudinaryClient;
+}
+
 function assertDevFallbackAllowed() {
   if (process.env.NODE_ENV === 'production') {
     const err = new Error('Media storage service is not configured');
     err.statusCode = 503;
     throw err;
   }
-}
-
-if (isCloudinaryConfigured) {
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET,
-    secure: true,
-  });
 }
 
 /**
@@ -53,12 +59,12 @@ async function uploadCheckInPhoto(buffer, mimeType = 'image/jpeg', folder = 'jgm
   }
 
   return new Promise((resolve, reject) => {
-    const uploadStream = cloudinary.uploader.upload_stream(
+    const uploadStream = getCloudinary().uploader.upload_stream(
       {
         folder,
         resource_type: 'image',
         format: 'webp',
-        transformation: [{ width: 1024, crop: 'limit', quality: 'auto:good' }],
+        transformation: [{ width: 1024, crop: 'limit', quality: 'auto:eco' }],
       },
       (err, result) => {
         if (err) return reject(err);
@@ -96,7 +102,7 @@ async function uploadVoiceClip(buffer, mimeType = 'audio/mp4', folder = 'jgm_fie
   }
 
   return new Promise((resolve, reject) => {
-    const uploadStream = cloudinary.uploader.upload_stream(
+    const uploadStream = getCloudinary().uploader.upload_stream(
       {
         folder,
         resource_type: 'video', // Cloudinary handles audio under video resource_type
@@ -140,7 +146,7 @@ async function uploadAvatarPhoto(buffer, mimeType = 'image/jpeg', folder = 'jgm_
   }
 
   return new Promise((resolve, reject) => {
-    const uploadStream = cloudinary.uploader.upload_stream(
+    const uploadStream = getCloudinary().uploader.upload_stream(
       {
         folder,
         resource_type: 'image',
@@ -172,7 +178,7 @@ async function destroyCloudinaryAssetByUrl(url) {
   try {
     const match = url.match(/\/upload\/(?:v\d+\/)?(.+)\.[a-z0-9]+(?:\?.*)?$/i);
     if (!match || !match[1]) return;
-    await cloudinary.uploader.destroy(match[1], { resource_type: 'image' });
+    await getCloudinary().uploader.destroy(match[1], { resource_type: 'image' });
   } catch (err) {
     console.warn('[Cloudinary] Cleanup skipped:', err.message);
   }
@@ -191,10 +197,10 @@ function getVoiceRetentionDays() {
  * VOICE_RETENTION_DAYS (default: 30 days) and clears stale audioUrl links in MongoDB.
  */
 async function cleanupExpiredVoiceClips({ retentionDays = getVoiceRetentionDays(), apiOverride = null, MessageModel = null } = {}) {
-  const api = apiOverride || cloudinary.api;
   if (!apiOverride && !isCloudinaryConfigured) {
     return { skipped: true, reason: 'cloudinary_not_configured', deletedCount: 0, expiredMessages: 0 };
   }
+  const api = apiOverride || getCloudinary().api;
   if (isCleaningVoice) {
     return { skipped: true, reason: 'already_running', deletedCount: 0, expiredMessages: 0 };
   }
@@ -210,12 +216,15 @@ async function cleanupExpiredVoiceClips({ retentionDays = getVoiceRetentionDays(
       let pages = 0;
       const toDelete = [];
 
-      // Cap pagination to 25 pages (2,500 assets/folder/run) to stay within Cloudinary Admin API hourly quota
+      // Scan oldest-first (direction: 'asc') and stop as soon as we reach unexpired assets
+      // Capped at 25 pages (2,500 assets/folder/run) to stay within Cloudinary Admin API hourly quota
+      let reachedRecent = false;
       do {
         const res = await api.resources({
           type: 'upload',
           resource_type: 'video',
           prefix: `${folder}/`,
+          direction: 'asc',
           max_results: 100,
           ...(nextCursor ? { next_cursor: nextCursor } : {}),
         });
@@ -224,11 +233,15 @@ async function cleanupExpiredVoiceClips({ retentionDays = getVoiceRetentionDays(
         scannedCount += items.length;
         for (const item of items) {
           const createdMs = new Date(item.created_at).getTime();
-          if (item.public_id && Number.isFinite(createdMs) && createdMs < cutoffMs) {
-            toDelete.push(item.public_id);
+          if (item.public_id && Number.isFinite(createdMs)) {
+            if (createdMs < cutoffMs) {
+              toDelete.push(item.public_id);
+            } else {
+              reachedRecent = true;
+            }
           }
         }
-        nextCursor = res?.next_cursor || undefined;
+        nextCursor = !reachedRecent && res?.next_cursor ? res.next_cursor : undefined;
         pages += 1;
       } while (nextCursor && pages < 25);
 
@@ -299,7 +312,10 @@ function stopVoiceCleanupScheduler() {
 }
 
 module.exports = {
-  cloudinary,
+  get cloudinary() {
+    return getCloudinary();
+  },
+  getCloudinary,
   isCloudinaryConfigured,
   uploadCheckInPhoto,
   uploadAvatarPhoto,

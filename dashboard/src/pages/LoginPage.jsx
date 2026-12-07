@@ -57,7 +57,10 @@ export default function LoginPage() {
     const trimmed = String(val || '').trim();
     if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return true;
     const digits = trimmed.replace(/\D/g, '');
-    return /^[6-9]\d{9}$/.test(digits);
+    if (digits.length === 10 && /^[6-9]\d{9}$/.test(digits)) return true;
+    if (digits.length === 11 && digits.startsWith('0') && /^[6-9]\d{9}$/.test(digits.slice(1))) return true;
+    if (digits.length === 12 && digits.startsWith('91') && /^[6-9]\d{9}$/.test(digits.slice(2))) return true;
+    return false;
   }
 
   async function handleRequestOtp(e) {

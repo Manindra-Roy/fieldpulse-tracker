@@ -1,10 +1,36 @@
-const XLSX = require('xlsx');
 const DailySummary = require('../models/DailySummary');
 const DispatchedPin = require('../models/DispatchedPin');
-const { formatISTDateTime, getISTDateString } = require('../utils/istDate');
+const { formatISTDateTime, getISTDateString, isValidCalendarDateString } = require('../utils/istDate');
 const { telemetryEngine } = require('./telemetryEngine');
 
 const MAX_EXPORT_RANGE_DAYS = 90;
+
+let cachedXlsx = null;
+function getXlsx() {
+  if (!cachedXlsx) {
+    cachedXlsx = require('xlsx');
+  }
+  return cachedXlsx;
+}
+
+function escapeCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function rowsToCsv(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return '';
+  const headers = Object.keys(rows[0]);
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  for (const row of rows) {
+    lines.push(headers.map((h) => escapeCsvCell(row[h])).join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
 
 function safeCellString(value) {
   if (value === null || value === undefined) return '';
@@ -30,8 +56,19 @@ function safePhotoCell(url) {
  */
 async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId }) {
   const todayIST = getISTDateString();
-  const fromDate = /^\d{4}-\d{2}-\d{2}$/.test(startDate || '') ? startDate : todayIST;
-  const toDate = /^\d{4}-\d{2}-\d{2}$/.test(endDate || '') ? endDate : fromDate;
+  if (startDate !== undefined && startDate !== '' && !isValidCalendarDateString(startDate)) {
+    const err = new Error('Invalid startDate; expected a valid YYYY-MM-DD calendar date');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (endDate !== undefined && endDate !== '' && !isValidCalendarDateString(endDate)) {
+    const err = new Error('Invalid endDate; expected a valid YYYY-MM-DD calendar date');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const fromDate = isValidCalendarDateString(startDate) ? startDate : todayIST;
+  const toDate = isValidCalendarDateString(endDate) ? endDate : fromDate;
 
   if (fromDate > toDate) {
     const err = new Error('startDate cannot be after endDate');
@@ -41,7 +78,7 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
 
   const rangeDays =
     Math.round((new Date(`${toDate}T00:00:00Z`) - new Date(`${fromDate}T00:00:00Z`)) / 86400000) + 1;
-  if (rangeDays > MAX_EXPORT_RANGE_DAYS) {
+  if (!Number.isFinite(rangeDays) || rangeDays < 1 || rangeDays > MAX_EXPORT_RANGE_DAYS) {
     const err = new Error(`Export range cannot exceed ${MAX_EXPORT_RANGE_DAYS} days`);
     err.statusCode = 400;
     throw err;
@@ -126,20 +163,22 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
     Photo_URL: safePhotoCell(p.photoUrl),
   }));
 
-  const workbook = XLSX.utils.book_new();
-  const summarySheet = XLSX.utils.json_to_sheet(
-    summaryRows.length > 0 ? summaryRows : [{ Notice: 'No daily summaries in selected date range' }]
-  );
-  XLSX.utils.book_append_sheet(workbook, summarySheet, 'Daily_Summaries');
+  const summarySheetRows =
+    summaryRows.length > 0 ? summaryRows : [{ Notice: 'No daily summaries in selected date range' }];
 
   if (format === 'csv') {
-    const csvString = XLSX.utils.sheet_to_csv(summarySheet);
+    const csvString = rowsToCsv(summarySheetRows);
     return {
       buffer: Buffer.from(csvString, 'utf8'),
       contentType: 'text/csv; charset=utf-8',
       filename: `JGM_FieldForce_${fromDate}_to_${toDate}.csv`,
     };
   }
+
+  const XLSX = getXlsx();
+  const workbook = XLSX.utils.book_new();
+  const summarySheet = XLSX.utils.json_to_sheet(summarySheetRows);
+  XLSX.utils.book_append_sheet(workbook, summarySheet, 'Daily_Summaries');
 
   const visitsSheet = XLSX.utils.json_to_sheet(
     visitRows.length > 0 ? visitRows : [{ Notice: 'No visits in selected date range' }]
@@ -154,4 +193,4 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
   };
 }
 
-module.exports = { buildReportBuffer };
+module.exports = { buildReportBuffer, rowsToCsv };

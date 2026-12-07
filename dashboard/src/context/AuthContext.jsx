@@ -56,7 +56,7 @@ export function AuthProvider({ children }) {
   async function login(email, password) {
     const data = await apiRequest('/api/auth/login', {
       method: 'POST',
-      body: { email, password },
+      body: { email, password, client: 'web' },
     });
 
     if (data.user.role === 'agent') {

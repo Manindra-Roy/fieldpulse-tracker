@@ -40,20 +40,24 @@ async function resolveCurrentUserId() {
  * Safe to call concurrently: callers await any active flush so drainAll never returns early.
  */
 export async function flushOfflineLocationQueue({ drainAll = false } = {}) {
-  if (activeFlushPromise) {
+  const preUserId = await resolveCurrentUserId();
+  while (activeFlushPromise) {
     await activeFlushPromise.catch(() => {});
-    if (!drainAll || getQueuedLocationCount() === 0) {
-      return { flushed: 0, remaining: getQueuedLocationCount() };
+    if (!drainAll || getQueuedLocationCount(preUserId) === 0) {
+      return { flushed: 0, remaining: getQueuedLocationCount(preUserId) };
     }
   }
 
   let totalFlushed = 0;
+  let resolvedUserId = preUserId;
 
   const runFlush = async () => {
     try {
       const token = await getToken();
       if (!token) return;
       const userId = await resolveCurrentUserId();
+      resolvedUserId = userId;
+      if (!userId) return;
 
       const maxRounds = drainAll ? 200 : 5;
       for (let round = 0; round < maxRounds; round += 1) {
@@ -76,13 +80,18 @@ export async function flushOfflineLocationQueue({ drainAll = false } = {}) {
             token,
             body: { points: payloadPoints },
           });
-          deleteQueuedLocations(batch.map((r) => r.id));
+          const deleted = deleteQueuedLocations(batch.map((r) => r.id));
           totalFlushed += batch.length;
+          if (!deleted) {
+            // Stop loop if SQLite delete failed so we don't re-POST the same rows repeatedly
+            break;
+          }
         } catch (err) {
           if (err?.status === 400) {
             // Quarantine/drop malformed batch so it never permanently poisons the queue head
             console.warn('[LocationTask] Dropping invalid 400 GPS batch:', err.message);
-            deleteQueuedLocations(batch.map((r) => r.id));
+            const dropped = deleteQueuedLocations(batch.map((r) => r.id));
+            if (!dropped) break;
             continue;
           }
           if (err?.status === 401 || err?.status === 403) {
@@ -107,7 +116,7 @@ export async function flushOfflineLocationQueue({ drainAll = false } = {}) {
   activeFlushPromise = runFlush();
   await activeFlushPromise;
 
-  return { flushed: totalFlushed, remaining: getQueuedLocationCount() };
+  return { flushed: totalFlushed, remaining: getQueuedLocationCount(resolvedUserId) };
 }
 
 // Register top-level background GPS TaskManager handler
@@ -131,6 +140,10 @@ if (!TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK)) {
     }
 
     const userId = await resolveCurrentUserId();
+    if (!userId) {
+      // Do not enqueue unowned GPS points after logout (prevents cross-user queue leaks on shared devices)
+      return;
+    }
     const formatted = locations.map((loc) => ({
       userId,
       lat: loc.coords.latitude,
@@ -215,7 +228,8 @@ export async function stopBackgroundTracking({ drainAll = true } = {}) {
   if (drainAll) {
     return flushOfflineLocationQueue({ drainAll: true });
   }
-  return { flushed: 0, remaining: getQueuedLocationCount() };
+  const uid = await resolveCurrentUserId();
+  return { flushed: 0, remaining: getQueuedLocationCount(uid) };
 }
 
 export async function isBackgroundTrackingActive() {

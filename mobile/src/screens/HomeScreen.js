@@ -268,6 +268,7 @@ export default function HomeScreen({ navigation }) {
 
   const [todayData, setTodayData] = useState(null);
   const [nextActivePin, setNextActivePin] = useState(null);
+  const [activePinsCount, setActivePinsCount] = useState(0);
   const [trackingActive, setTrackingActive] = useState(false);
   const [needsBgPermission, setNeedsBgPermission] = useState(false);
   const [offlineCount, setOfflineCount] = useState(0);
@@ -276,7 +277,9 @@ export default function HomeScreen({ navigation }) {
   const [syncingQueue, setSyncingQueue] = useState(false);
   const [batteryModalVisible, setBatteryModalVisible] = useState(false);
   const [slidingShift, setSlidingShift] = useState(false);
+  const [sliderResetNonce, setSliderResetNonce] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const punchingOutRef = useRef(false);
 
   const batteryProfile = getOemBatteryProfile();
 
@@ -297,23 +300,39 @@ export default function HomeScreen({ navigation }) {
       ]);
       setTodayData(data);
       setTrackingActive(isTracking);
-      setOfflineCount(getQueuedLocationCount());
+      setOfflineCount(getQueuedLocationCount(user?.id));
       const activeList = (pinsRes?.pins || []).filter(
         (p) => p.status === 'assigned' || p.status === 'arrived'
       );
+      setActivePinsCount(activeList.length);
       setNextActivePin(activeList[0] || null);
-      SecureStore.setItemAsync(CACHED_SHIFT_KEY, JSON.stringify(data)).catch(() => {});
+      if (user?.id) {
+        SecureStore.setItemAsync(
+          CACHED_SHIFT_KEY,
+          JSON.stringify({ userId: user.id, data })
+        ).catch(() => {});
+      }
+
+      if (punchingOutRef.current) {
+        return;
+      }
 
       if (data?.punchedIn && !isTracking) {
         const bgGranted = await hasBackgroundLocationPermission();
-        if (bgGranted) {
+        if (bgGranted && !punchingOutRef.current) {
           setNeedsBgPermission(false);
           startBackgroundTracking({ skipPermissionPrompt: true })
             .then((started) => setTrackingActive(Boolean(started)))
             .catch(() => {});
-        } else {
+        } else if (!bgGranted) {
           setNeedsBgPermission(true);
         }
+      } else if (!data?.punchedIn && isTracking) {
+        // Server says off-duty (e.g. punched out elsewhere or expired shift): stop stale OS GPS service
+        setNeedsBgPermission(false);
+        stopBackgroundTracking({ drainAll: false })
+          .then(() => setTrackingActive(false))
+          .catch(() => {});
       } else {
         setNeedsBgPermission(false);
       }
@@ -322,8 +341,9 @@ export default function HomeScreen({ navigation }) {
       try {
         const raw = await SecureStore.getItemAsync(CACHED_SHIFT_KEY);
         if (raw) {
-          const cached = JSON.parse(raw);
-          if (cached?.date === getTodayIST()) {
+          const parsed = JSON.parse(raw);
+          const cached = parsed?.userId && parsed?.data ? parsed.data : null;
+          if (cached && parsed.userId === user?.id && cached.date === getTodayIST()) {
             setTodayData((prev) => prev || cached);
           }
         }
@@ -333,7 +353,7 @@ export default function HomeScreen({ navigation }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -457,11 +477,16 @@ export default function HomeScreen({ navigation }) {
       'End Shift & Punch Out',
       'This stops live GPS tracking and calculates your final road-snapped mileage.',
       [
-        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Cancel',
+          style: 'cancel',
+          onPress: () => setSliderResetNonce((n) => n + 1),
+        },
         {
           text: 'Punch Out',
           style: 'destructive',
           onPress: async () => {
+            punchingOutRef.current = true;
             setActionLoading(true);
             let stoppedTracking = false;
             try {
@@ -475,12 +500,14 @@ export default function HomeScreen({ navigation }) {
                 timeoutMs: 45000,
                 body: gps,
               });
+              punchingOutRef.current = false;
               await refreshState();
               Alert.alert(
                 'Shift Completed',
                 `Final Mileage: ${res.summary?.roadSnappedKm ?? 0} km (${res.osrm?.mileageSource || 'verified'}).`
               );
             } catch (err) {
+              punchingOutRef.current = false;
               if (stoppedTracking) {
                 startBackgroundTracking({ skipPermissionPrompt: true })
                   .then((ok) => setTrackingActive(Boolean(ok)))
@@ -488,11 +515,13 @@ export default function HomeScreen({ navigation }) {
               }
               Alert.alert('Punch-Out Failed', err.message || 'Could not complete Punch-Out');
             } finally {
+              punchingOutRef.current = false;
               setActionLoading(false);
             }
           },
         },
-      ]
+      ],
+      { cancelable: true, onDismiss: () => setSliderResetNonce((n) => n + 1) }
     );
   }
 
@@ -518,8 +547,10 @@ export default function HomeScreen({ navigation }) {
     summary?.roadSnappedKm !== null && summary?.roadSnappedKm !== undefined
       ? Number(summary.roadSnappedKm).toFixed(1)
       : liveKm;
-  const pendingPins =
-    (todayData?.pinCounts?.assigned || 0) + (todayData?.pinCounts?.arrived || 0);
+  const pendingPins = Math.max(
+    activePinsCount,
+    (todayData?.pinCounts?.assigned || 0) + (todayData?.pinCounts?.arrived || 0)
+  );
   const visitsCompleted = summary?.visitsCompleted || 0;
   const totalTodayPins = visitsCompleted + pendingPins;
   const voiceLiveNow = voiceState?.status === 'connected';
@@ -679,6 +710,7 @@ export default function HomeScreen({ navigation }) {
                 mode={punchedIn ? 'out' : 'in'}
                 theme="light"
                 loading={actionLoading}
+                resetNonce={sliderResetNonce}
                 onComplete={punchedIn ? handlePunchOut : handlePunchIn}
                 onDragStateChange={setSlidingShift}
               />
@@ -814,6 +846,7 @@ export default function HomeScreen({ navigation }) {
                     navigation.navigate('Pins', {
                       screen: 'CheckIn',
                       params: { pin: nextActivePin },
+                      initial: false,
                     })
                   }
                   scaleTo={0.97}

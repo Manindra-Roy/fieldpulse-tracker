@@ -25,21 +25,36 @@ const INITIAL_STATE = {
 };
 
 export function LiveVoiceProvider({ children }) {
-  const { user, clearNowPlayingVoice } = useAuth();
+  const {
+    user,
+    clearNowPlayingVoice,
+    registerBeforeLogoutHook,
+    setLiveVoiceActiveCheck,
+  } = useAuth();
   const [rooms, setRooms] = useState([]);
   const [voiceState, setVoiceState] = useState(INITIAL_STATE);
   const clientRef = useRef(null);
+  const roomsRef = useRef([]);
+  roomsRef.current = rooms;
 
   useEffect(() => {
     const client = new MobileLiveVoiceClient({
       onStateChange: (snapshot) => setVoiceState(snapshot),
     });
     clientRef.current = client;
+    const unregLogout = registerBeforeLogoutHook?.(() => {
+      client.leaveRoom();
+    });
+    setLiveVoiceActiveCheck?.(
+      () => client.status === 'connected' || client.status === 'connecting'
+    );
     return () => {
+      unregLogout?.();
+      setLiveVoiceActiveCheck?.(null);
       client.destroy();
       clientRef.current = null;
     };
-  }, []);
+  }, [registerBeforeLogoutHook, setLiveVoiceActiveCheck]);
 
   // Bind presence & signaling listeners whenever user is logged in and socket connects
   useEffect(() => {
@@ -58,13 +73,13 @@ export function LiveVoiceProvider({ children }) {
     };
     const handleRoomUpdate = ({ roomId, participants }) => {
       if (!roomId || !Array.isArray(participants)) return;
-      setRooms((prev) => {
-        if (!prev.some((r) => r.roomId === roomId)) {
-          boundSocket?.emit('voice_room:list');
-          return prev;
-        }
-        return prev.map((r) => (r.roomId === roomId ? { ...r, participants } : r));
-      });
+      if (!roomsRef.current.some((r) => r.roomId === roomId)) {
+        boundSocket?.emit('voice_room:list');
+        return;
+      }
+      setRooms((prev) =>
+        prev.map((r) => (r.roomId === roomId ? { ...r, participants } : r))
+      );
     };
     const handleConnect = () => {
       boundSocket?.emit('voice_room:list');

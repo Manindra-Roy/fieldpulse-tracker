@@ -8,8 +8,25 @@ const MAX_ROOM_PARTICIPANTS = 25;
 const rooms = new Map();
 // Map<socketId, roomId>
 const socketToRoom = new Map();
-// Cache guider names for room display labels
+// Cache guider names for room display labels (bounded + short TTL so renames/deactivations propagate)
+const GUIDER_NAME_CACHE_TTL_MS = 60 * 1000;
+const MAX_GUIDER_NAME_CACHE_SIZE = 500;
 const guiderNameCache = new Map();
+
+function setGuiderNameCache(guiderId, name) {
+  if (!guiderId || !name) return;
+  const key = guiderId.toString();
+  if (guiderNameCache.size >= MAX_GUIDER_NAME_CACHE_SIZE && !guiderNameCache.has(key)) {
+    const oldestKey = guiderNameCache.keys().next().value;
+    if (oldestKey) guiderNameCache.delete(oldestKey);
+  }
+  guiderNameCache.set(key, { name, expiresAt: Date.now() + GUIDER_NAME_CACHE_TTL_MS });
+}
+
+function invalidateGuiderNameCache(guiderId) {
+  if (!guiderId) return;
+  guiderNameCache.delete(guiderId.toString());
+}
 
 function buildIceServers() {
   const iceServers = [
@@ -64,12 +81,16 @@ function areInSameRoom(socketIdA, socketIdB) {
 
 async function resolveGuiderName(guiderId) {
   if (!guiderId || !mongoose.Types.ObjectId.isValid(guiderId)) return null;
-  if (guiderNameCache.has(guiderId)) {
-    return guiderNameCache.get(guiderId);
+  const key = guiderId.toString();
+  const cached = guiderNameCache.get(key);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.name;
   }
-  const guider = await User.findById(guiderId).select('name role isActive').lean();
+  if (cached) guiderNameCache.delete(key);
+
+  const guider = await User.findById(key).select('name role isActive').lean();
   if (!guider || !guider.isActive || guider.role !== 'guider') return null;
-  guiderNameCache.set(guiderId, guider.name);
+  setGuiderNameCache(key, guider.name);
   return guider.name;
 }
 
@@ -104,7 +125,7 @@ async function canJoinRoom(actor, roomId) {
     }
 
     if (actor.role === 'guider' && actor.id === guiderId) {
-      guiderNameCache.set(actor.id, actor.name);
+      setGuiderNameCache(actor.id, actor.name);
       return {
         ok: true,
         roomId,
@@ -151,7 +172,7 @@ async function getAvailableRoomsForUser(actor) {
       .lean();
     for (const g of guiders) {
       const gId = g._id.toString();
-      guiderNameCache.set(gId, g.name);
+      setGuiderNameCache(gId, g.name);
       const roomId = `team_${gId}`;
       list.push({
         roomId,
@@ -163,7 +184,7 @@ async function getAvailableRoomsForUser(actor) {
       });
     }
   } else if (actor.role === 'guider') {
-    guiderNameCache.set(actor.id, actor.name);
+    setGuiderNameCache(actor.id, actor.name);
     const roomId = `team_${actor.id}`;
     list.unshift({
       roomId,
@@ -207,23 +228,35 @@ function leaveRoom(socketId) {
 }
 
 function joinRoom(socketId, actor, roomId, { muted = false, deafened = false } = {}) {
-  const previous = leaveRoom(socketId);
-  const map = getRoomMap(roomId, true);
+  const existingRoomId = socketToRoom.get(socketId) || null;
+  const targetMap = getRoomMap(roomId, true);
+
+  // Check capacity BEFORE leaving previous room so a failed switch never drops an active call
+  let duplicateCountInTarget = 0;
+  for (const [existingSocketId, existingParticipant] of targetMap.entries()) {
+    if (existingParticipant.userId === actor.id || existingSocketId === socketId) {
+      duplicateCountInTarget += 1;
+    }
+  }
+  if (targetMap.size - duplicateCountInTarget >= MAX_ROOM_PARTICIPANTS) {
+    if (targetMap.size === 0) rooms.delete(roomId);
+    return { ok: false, error: `Voice channel is full (max ${MAX_ROOM_PARTICIPANTS} participants)` };
+  }
+
+  const previous = existingRoomId && existingRoomId !== roomId ? leaveRoom(socketId) : null;
 
   // Evict duplicate sessions of the same user in the same voice room to avoid feedback echo
   const evictedSocketIds = [];
-  for (const [existingSocketId, existingParticipant] of map.entries()) {
+  for (const [existingSocketId, existingParticipant] of targetMap.entries()) {
     if (existingParticipant.userId === actor.id && existingSocketId !== socketId) {
-      map.delete(existingSocketId);
+      targetMap.delete(existingSocketId);
       socketToRoom.delete(existingSocketId);
       evictedSocketIds.push(existingSocketId);
     }
   }
 
-  if (map.size >= MAX_ROOM_PARTICIPANTS) {
-    return { ok: false, error: `Voice channel is full (max ${MAX_ROOM_PARTICIPANTS} participants)` };
-  }
-
+  const alreadyInTarget = existingRoomId === roomId && targetMap.has(socketId);
+  const prevParticipant = alreadyInTarget ? targetMap.get(socketId) : null;
   const participant = {
     socketId,
     userId: actor.id,
@@ -233,10 +266,10 @@ function joinRoom(socketId, actor, roomId, { muted = false, deafened = false } =
     muted: Boolean(muted || deafened),
     deafened: Boolean(deafened),
     speaking: false,
-    joinedAt: new Date().toISOString(),
+    joinedAt: prevParticipant?.joinedAt || new Date().toISOString(),
   };
 
-  map.set(socketId, participant);
+  targetMap.set(socketId, participant);
   socketToRoom.set(socketId, roomId);
 
   return {
@@ -246,6 +279,7 @@ function joinRoom(socketId, actor, roomId, { muted = false, deafened = false } =
     participants: getRoomParticipants(roomId),
     previous,
     evictedSocketIds,
+    rejoinedSameRoom: alreadyInTarget,
   };
 }
 
@@ -295,4 +329,5 @@ module.exports = {
   joinRoom,
   leaveRoom,
   updateParticipantState,
+  invalidateGuiderNameCache,
 };

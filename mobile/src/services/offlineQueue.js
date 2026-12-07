@@ -85,7 +85,7 @@ export function peekQueuedLocations(limit = 50, userId = null) {
     const db = getDb();
     if (userId) {
       return db.getAllSync(
-        'SELECT id, userId, lat, lng, accuracy, speed, heading, battery, recordedAt FROM gps_queue WHERE userId = ? OR userId IS NULL ORDER BY recordedAt ASC LIMIT ?',
+        'SELECT id, userId, lat, lng, accuracy, speed, heading, battery, recordedAt FROM gps_queue WHERE userId = ? ORDER BY recordedAt ASC LIMIT ?',
         [userId, limit]
       );
     }
@@ -100,13 +100,15 @@ export function peekQueuedLocations(limit = 50, userId = null) {
 }
 
 export function deleteQueuedLocations(ids) {
-  if (!Array.isArray(ids) || ids.length === 0) return;
+  if (!Array.isArray(ids) || ids.length === 0) return true;
   try {
     const db = getDb();
     const placeholders = ids.map(() => '?').join(',');
     db.runSync(`DELETE FROM gps_queue WHERE id IN (${placeholders})`, ids);
+    return true;
   } catch (err) {
     console.warn('[OfflineQueue] Delete error:', err?.message);
+    return false;
   }
 }
 
@@ -115,7 +117,7 @@ export function getQueuedLocationCount(userId = null) {
     const db = getDb();
     if (userId) {
       const row = db.getFirstSync(
-        'SELECT COUNT(*) as total FROM gps_queue WHERE userId = ? OR userId IS NULL',
+        'SELECT COUNT(*) as total FROM gps_queue WHERE userId = ?',
         [userId]
       );
       return row?.total || 0;
@@ -131,7 +133,7 @@ export function clearQueuedLocationsForOtherUsers(activeUserId) {
   if (!activeUserId) return;
   try {
     const db = getDb();
-    db.runSync('DELETE FROM gps_queue WHERE userId IS NOT NULL AND userId != ?', [activeUserId]);
+    db.runSync('DELETE FROM gps_queue WHERE userId IS NULL OR userId != ?', [activeUserId]);
   } catch {
     // ignore
   }

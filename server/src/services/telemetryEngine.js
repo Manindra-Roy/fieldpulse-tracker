@@ -1,10 +1,18 @@
-const turf = require('@turf/turf');
+const bpipMod = require('@turf/boolean-point-in-polygon');
+const booleanPointInPolygon = bpipMod.booleanPointInPolygon || bpipMod.default;
+const { point: turfPoint } = require('@turf/helpers');
 const DailySummary = require('../models/DailySummary');
 const LocationLog = require('../models/LocationLog');
 const Geofence = require('../models/Geofence');
 const User = require('../models/User');
-const { getISTDateString } = require('../utils/istDate');
+const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { haversineMeters, isValidLatLng } = require('../utils/geo');
+
+function parsePositiveNumber(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
 
 const MAX_ACCURACY_METERS = 35;
 const MAX_GEOFENCE_ACCURACY_METERS = 60;
@@ -12,16 +20,26 @@ const MAX_MARKER_JUMP_ACCURACY_METERS = 150;
 const MIN_DISPLACEMENT_METERS = 15;
 const MAX_SPEED_KMH = 120;
 const MAX_POINT_AGE_MS = 24 * 60 * 60 * 1000;
-const MAX_BUFFER_SIZE = Number(process.env.MAX_LOCATION_BUFFER_SIZE) || 15000;
-const MIN_PERSIST_DISPLACEMENT_METERS = 12;
-const STATIONARY_PERSIST_INTERVAL_MS = 120 * 1000; // 2 min heartbeat in DB when stationary
+const MAX_BUFFER_SIZE = Math.floor(parsePositiveNumber(process.env.MAX_LOCATION_BUFFER_SIZE, 15000));
+const MIN_PERSIST_DISPLACEMENT_METERS = parsePositiveNumber(process.env.MIN_PERSIST_DISPLACEMENT_METERS, 25);
+const STATIONARY_PERSIST_INTERVAL_MS = parsePositiveNumber(process.env.STATIONARY_PERSIST_INTERVAL_MS, 300 * 1000); // 5 min heartbeat in DB when stationary
+const SUMMARY_HEARTBEAT_INTERVAL_MS = parsePositiveNumber(process.env.SUMMARY_HEARTBEAT_INTERVAL_MS, 5 * 60 * 1000);
 const IDLE_THRESHOLD_MS = 5 * 60 * 1000;
 const OFFLINE_THRESHOLD_MS = 15 * 60 * 1000;
+
+function hasRoomListeners(io, roomName) {
+  const rooms = io?.sockets?.adapter?.rooms;
+  if (!rooms) return true; // Keep mock Socket.io objects working in unit tests
+  const room = rooms.get(roomName);
+  return Boolean(room && room.size > 0);
+}
 
 class TelemetryEngine {
   constructor() {
     this.activeAgents = new Map();
     this.hydratingAgents = new Map();
+    this.punchingOutAgents = new Set();
+    this.agentFlushPromises = new Map();
     this.locationBuffer = [];
     this.dirtySummaries = new Map();
     this.geofenceCache = [];
@@ -116,13 +134,15 @@ class TelemetryEngine {
    */
   async hydrateFromDB() {
     const todayIST = getISTDateString();
+    const yesterdayIST = getYesterdayISTDateString();
     try {
       const summaries = await DailySummary.find({
-        date: todayIST,
+        date: { $in: [todayIST, yesterdayIST] },
         'punchIn.time': { $ne: null },
         'punchOut.time': null,
       })
         .populate('agentId', 'name email phone employeeCode avatarUrl guiderId role isActive')
+        .sort({ date: -1 })
         .lean();
 
       this.activeAgents.clear();
@@ -130,6 +150,7 @@ class TelemetryEngine {
       for (const s of summaries) {
         if (!s.agentId || !s.agentId.isActive) continue;
         const agentId = s.agentId._id.toString();
+        if (this.activeAgents.has(agentId)) continue; // Prefer today's shift if both exist
         const lat = s.lastValidPoint?.lat ?? s.punchIn?.lat ?? null;
         const lng = s.lastValidPoint?.lng ?? s.punchIn?.lng ?? null;
         const ts =
@@ -149,7 +170,7 @@ class TelemetryEngine {
             : s.guiderId
               ? s.guiderId.toString()
               : null,
-          date: todayIST,
+          date: s.date,
           lat,
           lng,
           accuracy: s.lastValidPoint?.accuracy ?? s.punchIn?.accuracy ?? null,
@@ -208,6 +229,12 @@ class TelemetryEngine {
     const agentId = agent._id ? agent._id.toString() : agent.id;
     const guiderId = agent.guiderId ? agent.guiderId.toString() : null;
     const punchTimeMs = summary.punchIn?.time ? new Date(summary.punchIn.time).getTime() : Date.now();
+    const hasLastValid =
+      summary.lastValidPoint?.lat !== null &&
+      summary.lastValidPoint?.lat !== undefined &&
+      summary.lastValidPoint?.lng !== null &&
+      summary.lastValidPoint?.lng !== undefined;
+    const lastTs = summary.lastValidPoint?.timestamp || punchTimeMs;
 
     const state = {
       agentId,
@@ -219,10 +246,12 @@ class TelemetryEngine {
       avatarUrl: agent.avatarUrl || '',
       guiderId,
       date: summary.date,
-      lat: summary.punchIn?.lat ?? null,
-      lng: summary.punchIn?.lng ?? null,
-      accuracy: summary.punchIn?.accuracy ?? null,
-      speedKmh: 0,
+      lat: hasLastValid ? summary.lastValidPoint.lat : summary.punchIn?.lat ?? null,
+      lng: hasLastValid ? summary.lastValidPoint.lng : summary.punchIn?.lng ?? null,
+      accuracy: hasLastValid
+        ? summary.lastValidPoint.accuracy ?? summary.punchIn?.accuracy ?? null
+        : summary.punchIn?.accuracy ?? null,
+      speedKmh: summary.lastSpeedKmh || 0,
       heading: null,
       battery: summary.lastBattery ?? null,
       liveDistanceMeters: summary.liveDistanceMeters || 0,
@@ -231,14 +260,11 @@ class TelemetryEngine {
       lastValidPoint: {
         lat: summary.lastValidPoint?.lat ?? null,
         lng: summary.lastValidPoint?.lng ?? null,
-        timestamp:
-          summary.lastValidPoint?.lat !== null && summary.lastValidPoint?.lat !== undefined
-            ? summary.lastValidPoint?.timestamp || punchTimeMs
-            : 0,
+        timestamp: hasLastValid ? lastTs : 0,
         accuracy: summary.lastValidPoint?.accuracy ?? null,
       },
-      lastRecordedTimestamp: summary.lastValidPoint?.timestamp || punchTimeMs,
-      lastSeen: punchTimeMs,
+      lastRecordedTimestamp: lastTs,
+      lastSeen: lastTs,
       geofenceBreaches: summary.geofenceBreaches || 0,
       breachedGeofences: new Set(),
       punchedIn: true,
@@ -264,7 +290,9 @@ class TelemetryEngine {
    * Marks an agent as punching out so late batches don't re-hydrate or mutate RAM during OSRM.
    */
   beginPunchOut(agentId) {
-    const state = this.activeAgents.get(agentId.toString());
+    const id = agentId.toString();
+    this.punchingOutAgents.add(id);
+    const state = this.activeAgents.get(id);
     if (state) {
       state.punchingOut = true;
     }
@@ -272,7 +300,9 @@ class TelemetryEngine {
   }
 
   cancelPunchOut(agentId) {
-    const state = this.activeAgents.get(agentId.toString());
+    const id = agentId.toString();
+    this.punchingOutAgents.delete(id);
+    const state = this.activeAgents.get(id);
     if (state) {
       state.punchingOut = false;
     }
@@ -283,6 +313,7 @@ class TelemetryEngine {
    */
   unregisterPunchOut(agentId, dateIST = null) {
     const id = agentId.toString();
+    this.punchingOutAgents.delete(id);
     const state = this.activeAgents.get(id);
     this.activeAgents.delete(id);
     if (dateIST) {
@@ -306,21 +337,22 @@ class TelemetryEngine {
   async ingestBatch({ agent, points, io }) {
     const agentId = agent._id.toString();
     const todayIST = getISTDateString();
+    const yesterdayIST = getYesterdayISTDateString();
 
     let state = this.activeAgents.get(agentId);
-    if (state?.punchingOut) {
+    if (this.punchingOutAgents.has(agentId) || state?.punchingOut) {
       return {
         accepted: 0,
         deduplicated: points.length,
         distanceAddedMeters: 0,
-        liveDistanceMeters: Math.round(state.liveDistanceMeters || 0),
+        liveDistanceMeters: Math.round(state?.liveDistanceMeters || 0),
         breachAlerts: [],
         ignoredPostPunchOut: true,
       };
     }
 
-    // Roll over RAM state cleanly if midnight IST has passed
-    if (state && state.date !== todayIST) {
+    // Prune stale RAM state older than yesterday IST (preserve active overnight shifts from yesterdayIST)
+    if (state && state.date !== todayIST && state.date !== yesterdayIST) {
       this.activeAgents.delete(agentId);
       state = null;
     }
@@ -329,7 +361,7 @@ class TelemetryEngine {
       // Serialize concurrent initial hydrations for the same agent
       if (!this.hydratingAgents.has(agentId)) {
         const hydrationPromise = (async () => {
-          const existingSummary = await DailySummary.findOne({
+          let existingSummary = await DailySummary.findOne({
             agentId,
             date: todayIST,
           }).lean();
@@ -337,6 +369,22 @@ class TelemetryEngine {
           // Ignore delayed background GPS batches after the agent has already punched out today
           if (existingSummary?.punchOut?.time) {
             return { punchedOutToday: true, summary: existingSummary };
+          }
+
+          if (!existingSummary || !existingSummary.punchIn?.time) {
+            const overnight = await DailySummary.findOne({
+              agentId,
+              date: yesterdayIST,
+              'punchIn.time': { $ne: null },
+              'punchOut.time': null,
+            }).lean();
+            if (overnight) {
+              existingSummary = overnight;
+            }
+          }
+
+          if (this.punchingOutAgents.has(agentId)) {
+            return { punchedOutToday: true, summary: existingSummary || {} };
           }
 
           if (existingSummary && existingSummary.punchIn?.time) {
@@ -353,12 +401,12 @@ class TelemetryEngine {
       }
 
       const hydrated = await this.hydratingAgents.get(agentId);
-      if (hydrated?.punchedOutToday) {
+      if (this.punchingOutAgents.has(agentId) || hydrated?.punchedOutToday) {
         return {
           accepted: 0,
           deduplicated: points.length,
           distanceAddedMeters: 0,
-          liveDistanceMeters: Math.round(hydrated.summary.liveDistanceMeters || 0),
+          liveDistanceMeters: Math.round(hydrated?.summary?.liveDistanceMeters || 0),
           breachAlerts: [],
           ignoredPostPunchOut: true,
         };
@@ -506,30 +554,32 @@ class TelemetryEngine {
       state.lastSeen = pointTs;
 
       // Stationary DB write throttling: always keep RAM/Socket/geofences real-time,
-      // but only persist a MongoDB location_log when agent moved >= 12m or >= 2m elapsed.
+      // only persist a MongoDB location_log when fix is non-noisy and agent moved >= 25m or >= 5m elapsed.
       const prevPersisted = state.lastPersistedPoint;
       const shouldPersistLog =
-        !prevPersisted ||
-        pointTs - prevPersisted.timestamp >= STATIONARY_PERSIST_INTERVAL_MS ||
-        haversineMeters(prevPersisted.lat, prevPersisted.lng, lat, lng) >=
-          MIN_PERSIST_DISPLACEMENT_METERS;
+        shouldUpdateMarkerPos &&
+        (!prevPersisted ||
+          pointTs - prevPersisted.timestamp >= STATIONARY_PERSIST_INTERVAL_MS ||
+          haversineMeters(prevPersisted.lat, prevPersisted.lng, lat, lng) >=
+            MIN_PERSIST_DISPLACEMENT_METERS);
 
       if (shouldPersistLog) {
         if (this.locationBuffer.length >= MAX_BUFFER_SIZE) {
           this.locationBuffer.shift();
         }
-        this.locationBuffer.push({
+        // Omit null/unused fields to keep BSON documents compact on Atlas storage
+        const logDoc = {
           agentId: agent._id,
-          guiderId: state.guiderId || null,
           date: getISTDateString(pointTs),
-          lat,
-          lng,
-          accuracy,
+          lat: Number(lat.toFixed(6)),
+          lng: Number(lng.toFixed(6)),
           speed: state.speedKmh,
-          heading,
-          battery: state.battery,
           recordedAt: new Date(pointTs),
-        });
+        };
+        if (accuracy !== null) logDoc.accuracy = Number(accuracy.toFixed(1));
+        if (heading !== null) logDoc.heading = Math.round(heading);
+        if (state.battery !== null && state.battery !== undefined) logDoc.battery = state.battery;
+        this.locationBuffer.push(logDoc);
         state.lastPersistedPoint = { lat, lng, timestamp: pointTs };
       }
 
@@ -539,12 +589,12 @@ class TelemetryEngine {
     // Evaluate geofences only when an accurate GPS fix arrived (prevents cell-tower false breaches)
     if (accepted > 0 && isValidLatLng(state.lat, state.lng)) {
       if (latestAccurateFix) {
-        const pointFeature = turf.point([state.lng, state.lat]);
+        const pointFeature = turfPoint([state.lng, state.lat]);
         const applicableFences = this._getApplicableFences(agentId, state.guiderId);
 
         for (const fence of applicableFences) {
           try {
-            const isInside = turf.booleanPointInPolygon(pointFeature, fence.geometry);
+            const isInside = booleanPointInPolygon(pointFeature, fence.geometry);
             const wasBreached = state.breachedGeofences.has(fence.id);
 
             if (!isInside && !wasBreached) {
@@ -595,26 +645,55 @@ class TelemetryEngine {
         }
       }
 
-      // Queue dirty DailySummary persistence on next flush
+      // Queue dirty DailySummary persistence only when tracked fields changed or heartbeat elapsed
       if (state.punchedIn) {
-        this.dirtySummaries.set(`${agentId}_${state.date}`, {
-          agentId: agent._id,
-          date: state.date,
-          liveDistanceMeters: Math.round(state.liveDistanceMeters),
-          lastValidPoint: { ...state.lastValidPoint },
-          lastBattery: state.battery,
-          lastSpeedKmh: state.speedKmh,
-          geofenceBreaches: state.geofenceBreaches || 0,
-        });
+        const roundedDist = Math.round(state.liveDistanceMeters);
+        const prevQ = state.lastSummaryQueued;
+        const summaryChanged =
+          !prevQ ||
+          distanceAddedMeters > 0 ||
+          roundedDist !== prevQ.liveDistanceMeters ||
+          state.battery !== prevQ.lastBattery ||
+          (state.geofenceBreaches || 0) !== prevQ.geofenceBreaches ||
+          (state.lastValidPoint?.timestamp || 0) !== prevQ.lastValidTs ||
+          Math.abs((state.speedKmh || 0) - prevQ.speedKmh) >= 2 ||
+          nowMs - prevQ.queuedAt >= SUMMARY_HEARTBEAT_INTERVAL_MS;
+
+        if (summaryChanged) {
+          this.dirtySummaries.set(`${agentId}_${state.date}`, {
+            agentId: agent._id,
+            date: state.date,
+            liveDistanceMeters: roundedDist,
+            lastValidPoint: { ...state.lastValidPoint },
+            lastBattery: state.battery,
+            lastSpeedKmh: state.speedKmh,
+            geofenceBreaches: state.geofenceBreaches || 0,
+          });
+          state.lastSummaryQueued = {
+            liveDistanceMeters: roundedDist,
+            lastBattery: state.battery,
+            geofenceBreaches: state.geofenceBreaches || 0,
+            lastValidTs: state.lastValidPoint?.timestamp || 0,
+            speedKmh: state.speedKmh || 0,
+            queuedAt: nowMs,
+          };
+        }
       }
 
-      // Emit real-time Socket.io update to guider_${guiderId} and admins
+      // Emit real-time Socket.io update only when a guider or admin is actually listening
       if (io) {
-        const payload = this.serializeAgentState(state);
-        if (state.guiderId) {
-          io.to(`guider_${state.guiderId}`).emit('guider:agent_moved', payload);
+        const guiderRoom = state.guiderId ? `guider_${state.guiderId}` : null;
+        const notifyGuider = Boolean(guiderRoom && hasRoomListeners(io, guiderRoom));
+        const notifyAdmins = hasRoomListeners(io, 'admins');
+        if (notifyGuider || notifyAdmins) {
+          const payload = this.serializeAgentState(state);
+          if (notifyGuider) {
+            io.to(guiderRoom).emit('guider:agent_moved', payload);
+          }
+          if (notifyAdmins) {
+            io.to('admins').emit('guider:agent_moved', payload);
+          }
         }
-        io.to('admins').emit('guider:agent_moved', payload);
       }
     }
 
@@ -669,9 +748,9 @@ class TelemetryEngine {
     };
   }
 
-  pruneExpiredDates(todayIST = getISTDateString()) {
+  pruneExpiredDates(todayIST = getISTDateString(), yesterdayIST = getYesterdayISTDateString()) {
     for (const [id, state] of this.activeAgents.entries()) {
-      if (state.date && state.date !== todayIST) {
+      if (state.date && state.date !== todayIST && state.date !== yesterdayIST) {
         this.activeAgents.delete(id);
       }
     }
@@ -701,6 +780,9 @@ class TelemetryEngine {
   async flushBuffers() {
     while (this.flushPromise) {
       await this.flushPromise;
+    }
+    if (this.agentFlushPromises.size > 0) {
+      await Promise.allSettled(Array.from(this.agentFlushPromises.values()));
     }
     this.pruneExpiredDates();
     if (this.locationBuffer.length === 0 && this.dirtySummaries.size === 0) {
@@ -781,12 +863,15 @@ class TelemetryEngine {
    * Flushes buffered locations specifically for a single agent (called before Punch-Out OSRM & playback).
    */
   async flushAgentLocations(agentId) {
-    // Wait for any active batch flush so in-flight points for this agent are committed first
-    while (this.flushPromise) {
-      await this.flushPromise;
+    const idStr = agentId.toString();
+
+    // Wait for any active global batch flush or in-flight flush for this same agent
+    while (this.flushPromise || this.agentFlushPromises.has(idStr)) {
+      if (this.flushPromise) await this.flushPromise;
+      const pendingAgentFlush = this.agentFlushPromises.get(idStr);
+      if (pendingAgentFlush) await pendingAgentFlush.catch(() => {});
     }
 
-    const idStr = agentId.toString();
     const agentDocs = [];
     const remaining = [];
 
@@ -799,9 +884,14 @@ class TelemetryEngine {
     }
     this.locationBuffer = remaining;
 
-    if (agentDocs.length > 0) {
+    if (agentDocs.length === 0) {
+      return 0;
+    }
+
+    const runAgentFlush = (async () => {
       try {
         await LocationLog.insertMany(agentDocs, { ordered: false });
+        return agentDocs.length;
       } catch (err) {
         console.error('[Telemetry] Agent flush error:', err.message);
         const isSchemaError = err.name === 'ValidationError' || err.name === 'CastError';
@@ -809,9 +899,13 @@ class TelemetryEngine {
           this.locationBuffer = agentDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
         }
         throw err;
+      } finally {
+        this.agentFlushPromises.delete(idStr);
       }
-    }
-    return agentDocs.length;
+    })();
+
+    this.agentFlushPromises.set(idStr, runAgentFlush);
+    return runAgentFlush;
   }
 
   getStats() {

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Pause, Play, RotateCcw, X, Calendar, Route } from 'lucide-react';
-import { formatTimeIST } from '../../utils/formatters';
+import { formatTimeIST, getTodayIST } from '../../utils/formatters';
 
 export default function RoutePlaybackPanel({
   agents,
@@ -86,7 +86,7 @@ export default function RoutePlaybackPanel({
             <input
               type="date"
               value={date}
-              onChange={(e) => onChangeDate(e.target.value)}
+              onChange={(e) => onChangeDate(e.target.value || getTodayIST())}
               className="rounded-xl border border-slate-200 bg-[#F6F8F6] py-1.5 pl-8 pr-2.5 text-xs font-medium text-slate-900 focus:border-[#16A34A] focus:bg-white focus:outline-none"
             />
           </div>
