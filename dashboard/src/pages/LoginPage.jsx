@@ -431,7 +431,18 @@ export default function LoginPage() {
           )}
 
           <div className="mt-8 border-t border-slate-100 pt-5 text-center text-[11px] text-slate-400">
-            Authorized JGM Industries personnel only · Asia/Kolkata (IST)
+            <div>Authorized JGM Industries personnel only · Asia/Kolkata (IST)</div>
+            <div className="mt-1.5 text-[11px] text-slate-400">
+              Architected by{' '}
+              <a
+                href="https://manindra.in"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-slate-600 transition hover:text-[#16A34A]"
+              >
+                manindra.in
+              </a>
+            </div>
           </div>
         </div>
       </div>

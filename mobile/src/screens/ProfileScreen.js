@@ -36,6 +36,7 @@ import {
 } from '../config/env';
 import { connectMobileSocket, disconnectMobileSocket } from '../services/socket';
 import BatteryWarningModal from '../components/BatteryWarningModal';
+import { fetchAppUpdateStatus } from '../components/AppUpdateModal';
 import { COLORS, RADIUS, SHADOW, getInitials } from '../theme/tokens';
 
 function SettingsRow({ icon, iconBg, iconColor, title, subtitle, right, onPress, isLast }) {
@@ -75,6 +76,7 @@ export default function ProfileScreen({ navigation }) {
   const [syncingQueue, setSyncingQueue] = useState(false);
   const [serverUrl, setServerUrl] = useState(API_BASE_URL);
   const [showBatteryModal, setShowBatteryModal] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   // Edit Profile Modal
   const [editOpen, setEditOpen] = useState(false);
@@ -316,6 +318,45 @@ export default function ProfileScreen({ navigation }) {
       }
     } finally {
       setSyncingQueue(false);
+    }
+  }
+
+  async function handleCheckForUpdates() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const status = await fetchAppUpdateStatus();
+      if (status?.updateAvailable) {
+        const notes = status.releaseNotes ? `\n\n${status.releaseNotes}` : '';
+        const url = status.downloadUrl || 'https://track.jgmindustries.in/download';
+        Alert.alert(
+          status.mandatory ? 'Update Required' : 'App Update Available',
+          `A newer version (v${status.latestVersion}) is available. You are on v${appVersion}.${notes}`,
+          [
+            ...(status.mandatory ? [] : [{ text: 'Later', style: 'cancel' }]),
+            {
+              text: 'Download Update',
+              onPress: () => {
+                Linking.openURL(url).catch(() => {
+                  Alert.alert(
+                    'Unable to Open Link',
+                    `Open ${url} in Chrome to download the latest APK.`
+                  );
+                });
+              },
+            },
+          ]
+        );
+      } else {
+        Alert.alert('Up to Date', `You are running the latest version (v${appVersion}).`);
+      }
+    } catch (err) {
+      Alert.alert(
+        'Update Check Failed',
+        err?.message || 'Could not reach server. Check your internet connection and try again.'
+      );
+    } finally {
+      setCheckingUpdate(false);
     }
   }
 
@@ -603,6 +644,20 @@ export default function ProfileScreen({ navigation }) {
           title="Android Battery Safeguard"
           subtitle={`${batteryProfile.brand} background GPS reliability`}
           onPress={() => setShowBatteryModal(true)}
+        />
+
+        <SettingsRow
+          icon="cloud-download-outline"
+          iconBg="#ECFDF5"
+          iconColor={COLORS.emerald}
+          title="Check for Updates"
+          subtitle={checkingUpdate ? 'Checking latest release...' : `Current version v${appVersion}`}
+          onPress={checkingUpdate ? undefined : handleCheckForUpdates}
+          right={
+            checkingUpdate ? (
+              <ActivityIndicator size="small" color={COLORS.emerald} />
+            ) : undefined
+          }
           isLast={!ALLOW_SERVER_URL_OVERRIDE}
         />
 
@@ -628,6 +683,15 @@ export default function ProfileScreen({ navigation }) {
       <Text style={styles.footerText}>
         JGM Industries FieldForce · v{appVersion}
       </Text>
+      <TouchableOpacity
+        style={styles.architectBtn}
+        onPress={() => Linking.openURL('https://manindra.in').catch(() => {})}
+        activeOpacity={0.7}
+      >
+        <Text style={styles.architectText}>
+          Architected by <Text style={styles.architectLink}>manindra.in</Text>
+        </Text>
+      </TouchableOpacity>
 
       {/* Battery Safeguard Modal */}
       <BatteryWarningModal
@@ -1177,6 +1241,19 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     fontSize: 11,
     color: COLORS.inkSubtle,
+  },
+  architectBtn: {
+    marginTop: 5,
+    alignItems: 'center',
+    paddingVertical: 2,
+  },
+  architectText: {
+    fontSize: 11,
+    color: COLORS.inkSubtle,
+  },
+  architectLink: {
+    fontWeight: '700',
+    color: COLORS.inkSecondary,
   },
 
   modalBackdrop: {

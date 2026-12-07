@@ -16,6 +16,7 @@ import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { LiveVoiceProvider, useLiveVoice } from './src/context/LiveVoiceContext';
 import LiveVoiceHud from './src/components/LiveVoiceHud';
 import AnimatedSplash from './src/components/AnimatedSplash';
+import AppUpdateModal from './src/components/AppUpdateModal';
 import FloatingTabBar from './src/components/FloatingTabBar';
 import LoginScreen from './src/screens/LoginScreen';
 import HomeScreen from './src/screens/HomeScreen';
@@ -218,6 +219,8 @@ function RootNavigator({ fontsReady }) {
           onFinish={handleSplashFinish}
         />
       ) : null}
+
+      {!loading && !splashVisible ? <AppUpdateModal /> : null}
     </View>
   );
 }

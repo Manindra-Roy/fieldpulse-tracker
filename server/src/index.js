@@ -252,6 +252,32 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Public Lightweight Android App Version Check Endpoint (GET /api/app/version) — zero DB calls
+app.get('/api/app/version', apiLimiter, (req, res) => {
+  const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
+  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.3').trim();
+  const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
+  const latestVersionCode =
+    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 18;
+  const parsedMinCode = Number(process.env.MIN_APP_VERSION_CODE);
+  const minVersionCode =
+    Number.isFinite(parsedMinCode) && parsedMinCode >= 0 ? Math.floor(parsedMinCode) : 0;
+  const releaseNotes = (
+    process.env.APP_UPDATE_NOTES ||
+    'In-app update checker, Live Voice audio routing, and reliability improvements.'
+  ).trim();
+
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.json({
+    platform: 'android',
+    latestVersion,
+    latestVersionCode,
+    minVersionCode,
+    releaseNotes,
+    downloadUrl: `${publicUrl}/download`,
+  });
+});
+
 // Detailed Diagnostics (Admin-only)
 app.get('/api/health/details', authenticate, authorize('admin'), (req, res) => {
   const dbReady = mongoose.connection.readyState === 1;

@@ -5,6 +5,7 @@ import {
   Easing,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -565,6 +566,15 @@ export default function LoginScreen() {
                 <Ionicons name="shield-checkmark-outline" size={13} color="#9CA3AF" />
                 <Text style={styles.footerText}>JGM Industries · Authorized Field Personnel</Text>
               </View>
+              <TouchableOpacity
+                style={styles.architectRow}
+                onPress={() => Linking.openURL('https://manindra.in').catch(() => {})}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.architectText}>
+                  Architected by <Text style={styles.architectLink}>manindra.in</Text>
+                </Text>
+              </TouchableOpacity>
             </FadeSlideView>
           </ScrollView>
         ) : step === 'otp' ? (
@@ -1259,6 +1269,21 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '500',
     color: '#9CA3AF',
+  },
+  architectRow: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 4,
+    paddingBottom: 2,
+  },
+  architectText: {
+    fontSize: 11,
+    fontWeight: '500',
+    color: '#9CA3AF',
+  },
+  architectLink: {
+    fontWeight: '700',
+    color: '#4B5563',
   },
 
   // Sub-Pages (OTP & Email)

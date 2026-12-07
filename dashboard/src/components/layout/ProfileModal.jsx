@@ -385,6 +385,18 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
             </form>
           )}
         </div>
+
+        <div className="border-t border-slate-100 bg-[#F8FAF8] px-5 py-2.5 text-center text-[11px] text-slate-400">
+          Architected by{' '}
+          <a
+            href="https://manindra.in"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-semibold text-slate-600 transition hover:text-[#16A34A]"
+          >
+            manindra.in
+          </a>
+        </div>
       </div>
     </div>
   );

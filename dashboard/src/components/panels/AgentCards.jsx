@@ -451,6 +451,18 @@ export default function AgentCards({
           })
         )}
       </div>
+
+      <div className="border-t border-slate-100 bg-white px-3.5 py-2 text-center text-[10.5px] text-slate-400">
+        Architected by{' '}
+        <a
+          href="https://manindra.in"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-semibold text-slate-600 transition hover:text-[#16A34A]"
+        >
+          manindra.in
+        </a>
+      </div>
     </div>
   );
 }
