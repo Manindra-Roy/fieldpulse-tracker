@@ -5,7 +5,7 @@ const User = require('../models/User');
 const DailySummary = require('../models/DailySummary');
 const { authenticate, authorize, invalidateAuthUserCache } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
-const { getISTDateString } = require('../utils/istDate');
+const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { evictSocketFromVoiceRoom } = require('../sockets/socketHandler');
 const { invalidateGuiderNameCache } = require('../services/voiceRooms');
 const { normalizeIndianPhone, buildPhoneMatchRegex } = require('../services/otpService');
@@ -230,7 +230,7 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
 
     const { name, phone, employeeCode, role, guiderId, isActive, password } = req.body || {};
 
-    if (req.params.id === req.user.id) {
+    if (existing._id.toString() === req.user.id) {
       if (isActive === false) {
         return res.status(400).json({ error: 'Cannot deactivate your own admin account' });
       }
@@ -277,10 +277,10 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
       updates.guiderId = null;
     } else if (guiderId !== undefined) {
       if (guiderId) {
-        if (!mongoose.Types.ObjectId.isValid(guiderId)) {
+        if (typeof guiderId !== 'string' || !/^[0-9a-fA-F]{24}$/.test(guiderId)) {
           return res.status(400).json({ error: 'Invalid guiderId' });
         }
-        if (String(guiderId) === req.params.id) {
+        if (guiderId.toLowerCase() === existing._id.toString()) {
           return res.status(400).json({ error: 'A user cannot be assigned as their own guider' });
         }
         const guider = await User.findById(guiderId).select('role isActive').lean();
@@ -328,8 +328,12 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
     const nextGuiderId = updated.guiderId ? updated.guiderId.toString() : null;
 
     if (prevGuiderId !== nextGuiderId) {
-      await DailySummary.updateOne(
-        { agentId: updated._id, date: getISTDateString(), 'punchOut.time': null },
+      await DailySummary.updateMany(
+        {
+          agentId: updated._id,
+          date: { $in: [getISTDateString(), getYesterdayISTDateString()] },
+          'punchOut.time': null,
+        },
         { $set: { guiderId: updated.guiderId || null } }
       );
     }
@@ -355,10 +359,10 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
 // DELETE /api/users/:id (Admin only)
 router.delete('/:id', authenticate, authorize('admin'), async (req, res, next) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    if (typeof req.params.id !== 'string' || !/^[0-9a-fA-F]{24}$/.test(req.params.id)) {
       return res.status(400).json({ error: 'Invalid user ID' });
     }
-    if (req.params.id === req.user.id) {
+    if (req.params.id.toLowerCase() === req.user.id) {
       return res.status(400).json({ error: 'Cannot delete your own admin account' });
     }
 

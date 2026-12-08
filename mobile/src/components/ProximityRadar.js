@@ -46,7 +46,11 @@ export default function ProximityRadar({
   // Tactile haptic lock-on when crossing into the 100m check-in radius
   useEffect(() => {
     if (isLocked && !wasLockedRef.current) {
-      Vibration.vibrate([0, 20, 45, 25]);
+      try {
+        Vibration.vibrate([0, 20, 45, 25]);
+      } catch {
+        // ignore if device blocks vibration
+      }
     }
     wasLockedRef.current = isLocked;
   }, [isLocked]);

@@ -108,7 +108,11 @@ export default function GeofenceLayer({
                 <div className="text-xs text-slate-500 mt-1">
                   Assigned Agents:{' '}
                   {fence.assignedAgentIds?.length
-                    ? fence.assignedAgentIds.map((a) => a.name || a).join(', ')
+                    ? fence.assignedAgentIds
+                        .filter(Boolean)
+                        .map((a) => (typeof a === 'object' ? a.name || a.email || a._id || '' : String(a)))
+                        .filter(Boolean)
+                        .join(', ') || 'All Team Agents'
                     : 'All Team Agents'}
                 </div>
                 {(isAdmin ||

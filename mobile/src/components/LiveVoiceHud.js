@@ -145,7 +145,7 @@ export default function LiveVoiceHud({ topInset = 24, onPressOpen }) {
             </Text>
             <Text style={styles.sub} numberOfLines={1}>
               {speakers.length > 0
-                ? `${speakers.map((s) => s.name.split(' ')[0]).join(', ')} speaking`
+                ? `${speakers.map((s) => String(s?.name || 'User').split(' ')[0]).join(', ')} speaking`
                 : `${voiceState.participants.length} live · ${durationText}`}
             </Text>
           </View>

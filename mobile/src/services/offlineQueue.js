@@ -4,13 +4,13 @@ let dbInstance = null;
 
 function getDb() {
   if (!dbInstance) {
-    dbInstance = SQLite.openDatabaseSync('jgm_fieldforce_offline.db');
+    const db = SQLite.openDatabaseSync('jgm_fieldforce_offline.db');
     try {
-      dbInstance.execSync('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+      db.execSync('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     } catch {
       // ignore pragma errors on older SQLite builds
     }
-    dbInstance.execSync(`
+    db.execSync(`
       CREATE TABLE IF NOT EXISTS gps_queue (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         userId TEXT,
@@ -27,13 +27,14 @@ function getDb() {
     `);
     // Safe migration for existing installs created before userId column existed
     try {
-      const cols = dbInstance.getAllSync('PRAGMA table_info(gps_queue)');
+      const cols = db.getAllSync('PRAGMA table_info(gps_queue)');
       if (!cols.some((c) => c.name === 'userId')) {
-        dbInstance.execSync('ALTER TABLE gps_queue ADD COLUMN userId TEXT;');
+        db.execSync('ALTER TABLE gps_queue ADD COLUMN userId TEXT;');
       }
     } catch {
       // ignore if already migrated
     }
+    dbInstance = db;
   }
   return dbInstance;
 }

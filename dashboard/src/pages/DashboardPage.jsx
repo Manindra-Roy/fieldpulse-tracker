@@ -75,7 +75,6 @@ export default function DashboardPage() {
   // Chat drawer & Walkie-Talkie voice
   const [chatPeer, setChatPeer] = useState(null);
   const chatPeerRef = useRef(null);
-  const [incomingMessage, setIncomingMessage] = useState(null);
   const [unreadByAgent, setUnreadByAgent] = useState({});
   const [walkieAutoPlay, setWalkieAutoPlay] = useState(true);
   const walkieAutoPlayRef = useRef(true);
@@ -85,6 +84,8 @@ export default function DashboardPage() {
   // Live Voice Channels (full-duplex WebRTC team & operations audio)
   const [liveVoiceOpen, setLiveVoiceOpen] = useState(false);
   const [voiceRoomsList, setVoiceRoomsList] = useState([]);
+  const voiceRoomsListRef = useRef([]);
+  voiceRoomsListRef.current = voiceRoomsList;
   const [liveVoiceState, setLiveVoiceState] = useState({
     status: 'idle',
     roomId: null,
@@ -141,8 +142,15 @@ export default function DashboardPage() {
   const [actionError, setActionError] = useState('');
   const lastISTDateRef = useRef(getTodayIST());
   const hasDisconnectedRef = useRef(false);
+  const initialLoadInFlightRef = useRef(false);
+  const lastInitialLoadTsRef = useRef(0);
 
-  const loadInitialData = useCallback(async () => {
+  const loadInitialData = useCallback(async ({ force = false } = {}) => {
+    if (initialLoadInFlightRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastInitialLoadTsRef.current < 4000) return;
+    initialLoadInFlightRef.current = true;
+    lastInitialLoadTsRef.current = now;
     try {
       const todayIST = getTodayIST();
       const [liveRes, pinsRes, fencesRes, threadsRes] = await Promise.all([
@@ -166,11 +174,13 @@ export default function DashboardPage() {
       }
     } catch (err) {
       setActionError(err.message || 'Failed to refresh live dashboard data');
+    } finally {
+      initialLoadInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    loadInitialData();
+    loadInitialData({ force: true });
   }, [loadInitialData]);
 
   // Safety timeout so activeSpeaker indicator never remains stuck if remote peer drops silently
@@ -379,7 +389,6 @@ export default function DashboardPage() {
     };
 
     const handleChatMessage = (msg) => {
-      setIncomingMessage(msg);
       if (msg.senderId !== user.id) {
         if (!chatPeerRef.current || chatPeerRef.current.agentId !== msg.senderId) {
           setUnreadByAgent((u) => ({
@@ -413,6 +422,8 @@ export default function DashboardPage() {
         setNowPlayingVoice((cur) =>
           cur?._id === clip._id && walkieAutoPlayRef.current ? { ...cur, blocked: true } : cur
         );
+      } else if (!res?.ok && !res?.aborted) {
+        setNowPlayingVoice((cur) => (cur?._id === clip._id ? null : cur));
       }
     };
 
@@ -424,13 +435,13 @@ export default function DashboardPage() {
 
     const handleVoiceRoomUpdate = ({ roomId, participants }) => {
       if (!roomId || !Array.isArray(participants)) return;
-      setVoiceRoomsList((prev) => {
-        if (!prev.some((r) => r.roomId === roomId)) {
-          socket.emit('voice_room:list');
-          return prev;
-        }
-        return prev.map((r) => (r.roomId === roomId ? { ...r, participants } : r));
-      });
+      if (!voiceRoomsListRef.current.some((r) => r.roomId === roomId)) {
+        socket.emit('voice_room:list');
+        return;
+      }
+      setVoiceRoomsList((prev) =>
+        prev.map((r) => (r.roomId === roomId ? { ...r, participants } : r))
+      );
     };
 
     liveVoiceClientRef.current?.attachSocket(socket);
@@ -563,9 +574,10 @@ export default function DashboardPage() {
     return geofences.filter((f) => {
       const fGuiderId = typeof f.guiderId === 'object' ? f.guiderId?._id : f.guiderId;
       if (String(fGuiderId) === selectedGuiderId) return true;
-      const assigned = (f.assignedAgentIds || []).map((a) =>
-        typeof a === 'object' ? String(a._id || a.id) : String(a)
-      );
+      const assigned = (f.assignedAgentIds || [])
+        .filter(Boolean)
+        .map((a) => (typeof a === 'object' ? String(a._id || a.id || '') : String(a)))
+        .filter(Boolean);
       if (assigned.some((id) => teamIds.has(id))) return true;
       // Include org-wide Admin geofences (no specific agent assigned and not owned by another guider)
       return assigned.length === 0 && !guiderNameById.has(String(fGuiderId));
@@ -713,6 +725,10 @@ export default function DashboardPage() {
     setUnreadByAgent((prev) => ({ ...prev, [agent.agentId]: 0 }));
   }
 
+  const handleSetPttActive = useCallback((active) => {
+    liveVoiceClientRef.current?.setPttActive(active);
+  }, []);
+
   function handleOpenPlayback(agent) {
     setPlaybackAgentId(agent.agentId);
     setPlaybackOpen(true);
@@ -777,7 +793,7 @@ export default function DashboardPage() {
 
       {activeView === 'users' && user.role === 'admin' ? (
         <div className="flex-1 overflow-hidden">
-          <UserManagement onUsersChanged={loadInitialData} />
+          <UserManagement onUsersChanged={() => loadInitialData({ force: true })} />
         </div>
       ) : activeView === 'reports' ? (
         <div className="flex-1 overflow-hidden">
@@ -911,7 +927,7 @@ export default function DashboardPage() {
 
               <button
                 type="button"
-                onClick={loadInitialData}
+                onClick={() => loadInitialData({ force: true })}
                 title="Refresh Live Snapshot"
                 className="rounded-xl p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
               >
@@ -1099,7 +1115,6 @@ export default function DashboardPage() {
         peerAgent={chatPeer}
         currentUser={user}
         socketConnected={socketConnected}
-        incomingMessage={incomingMessage}
         peerIsTalking={Boolean(chatPeer && activeSpeaker?.fromUserId === chatPeer.agentId)}
         walkieAutoPlay={walkieAutoPlay}
         onToggleAutoPlay={() => setWalkieAutoPlay((v) => !v)}
@@ -1124,7 +1139,7 @@ export default function DashboardPage() {
         onToggleMute={() => liveVoiceClientRef.current?.toggleMute()}
         onToggleDeafen={() => liveVoiceClientRef.current?.toggleDeafen()}
         onTogglePttMode={(enabled) => liveVoiceClientRef.current?.setPttMode(enabled)}
-        onSetPttActive={(active) => liveVoiceClientRef.current?.setPttActive(active)}
+        onSetPttActive={handleSetPttActive}
         onTogglePeerLocalMute={(sid) => liveVoiceClientRef.current?.togglePeerLocalMute(sid)}
         onResumeAudio={() => liveVoiceClientRef.current?.resumeAllAudio()}
         onClearError={() => liveVoiceClientRef.current?.clearError()}

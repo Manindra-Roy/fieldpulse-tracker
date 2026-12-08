@@ -60,11 +60,13 @@ export default function PinCard({ pin, onOpenCheckIn }) {
         </View>
       </View>
 
-      {pin.status === 'completed' && pin.leadName ? (
+      {pin.status === 'completed' ? (
         <View style={styles.outcomeBox}>
           <Ionicons name="checkmark-circle" size={15} color={COLORS.emerald} />
           <Text style={styles.outcomeText}>
-            {pin.leadName} · {pin.outcome}
+            {pin.leadName
+              ? `${pin.leadName} · ${pin.outcome || 'Completed'}`
+              : `Photo & GPS Verified · ${pin.outcome || 'Completed'}`}
           </Text>
         </View>
       ) : null}

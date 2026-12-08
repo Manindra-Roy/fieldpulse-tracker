@@ -61,6 +61,8 @@ export default function ChatScreen({ route }) {
   useEffect(() => {
     if (route?.params?.tab === 'voice') {
       setCommMode('voice');
+    } else if (route?.params?.tab === 'chat') {
+      setCommMode('chat');
     }
   }, [route?.params?.tab, route?.params?.ts]);
 
@@ -225,19 +227,22 @@ export default function ChatScreen({ route }) {
 
   async function handleSend() {
     const trimmed = text.trim();
-    if (!trimmed || !guiderId || sending) return;
+    const targetPeerId = guiderId;
+    if (!trimmed || !targetPeerId || sending) return;
     setSending(true);
     setVoiceError('');
     try {
       const res = await apiRequest('/api/messages', {
         method: 'POST',
-        body: { recipientId: guiderId, text: trimmed },
+        body: { recipientId: targetPeerId, text: trimmed },
       });
-      setMessages((prev) => {
-        if (prev.some((m) => m._id === res.message._id)) return prev;
-        return [...prev, res.message];
-      });
-      setText('');
+      if (isMountedRef.current && activePeerIdRef.current === targetPeerId && res?.message) {
+        setMessages((prev) => {
+          if (prev.some((m) => m._id === res.message._id)) return prev;
+          return [...prev, res.message];
+        });
+      }
+      if (isMountedRef.current) setText('');
     } catch (err) {
       if (isMountedRef.current) {
         setVoiceError(err.message || 'Failed to send message');
@@ -299,7 +304,8 @@ export default function ChatScreen({ route }) {
 
   async function handleStopAndSendVoice() {
     const rec = recorderRef.current;
-    if (!rec || !guiderId || isSendingVoiceRef.current) return;
+    const targetPeerId = talkingPeerRef.current || guiderId;
+    if (!rec || !targetPeerId || isSendingVoiceRef.current) return;
     recorderRef.current = null;
     isSendingVoiceRef.current = true;
 
@@ -325,11 +331,11 @@ export default function ChatScreen({ route }) {
 
       const res = await uploadMobileVoiceMessage({
         uri: recorded.uri,
-        recipientId: guiderId,
+        recipientId: targetPeerId,
         durationSec: recorded.durationSec,
       });
 
-      if (isMountedRef.current && res?.message) {
+      if (isMountedRef.current && activePeerIdRef.current === targetPeerId && res?.message) {
         setMessages((prev) => {
           if (prev.some((m) => m._id === res.message._id)) return prev;
           return [...prev, res.message];

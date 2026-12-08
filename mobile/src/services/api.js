@@ -17,11 +17,26 @@ export async function saveToken(token) {
 }
 
 export async function getToken() {
-  return SecureStore.getItemAsync(TOKEN_KEY);
+  try {
+    return await SecureStore.getItemAsync(TOKEN_KEY);
+  } catch {
+    // Recover from Android Keystore / backup restore AEAD decryption corruption
+    await SecureStore.deleteItemAsync(TOKEN_KEY).catch(() => {});
+    return null;
+  }
+}
+
+function isPublicAuthPath(path) {
+  return (
+    path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/auth/otp/') ||
+    path.startsWith('/api/app/version')
+  );
 }
 
 export async function apiRequest(path, options = {}) {
-  const token = options.token || (await getToken());
+  const skipAuth = Boolean(options.skipAuth) || isPublicAuthPath(path);
+  const token = skipAuth ? null : options.token || (await getToken());
   const baseUrl = await getApiBaseUrl();
   const isFormData = options.body instanceof FormData;
   const timeoutMs = options.timeoutMs || (isFormData ? 45000 : 20000);
@@ -36,6 +51,7 @@ export async function apiRequest(path, options = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   let response;
+  let text = '';
   try {
     response = await fetch(`${baseUrl}${path}`, {
       ...options,
@@ -46,6 +62,7 @@ export async function apiRequest(path, options = {}) {
           ? JSON.stringify(options.body)
           : options.body,
     });
+    text = await response.text();
   } catch (err) {
     if (err.name === 'AbortError') {
       throw new Error('Request timed out. Check your internet or server connection.');
@@ -55,7 +72,6 @@ export async function apiRequest(path, options = {}) {
     clearTimeout(timer);
   }
 
-  const text = await response.text();
   let json = {};
   try {
     json = text ? JSON.parse(text) : {};

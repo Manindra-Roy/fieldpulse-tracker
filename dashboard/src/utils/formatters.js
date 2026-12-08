@@ -35,7 +35,7 @@ export function formatRelativeTime(value) {
 }
 
 export function getInitials(name = '') {
-  return name
+  return String(name || '')
     .trim()
     .split(/\s+/)
     .slice(0, 2)

@@ -227,6 +227,7 @@ class TelemetryEngine {
    */
   registerPunchIn(agent, summary) {
     const agentId = agent._id ? agent._id.toString() : agent.id;
+    this.punchingOutAgents.delete(agentId);
     const guiderId = agent.guiderId ? agent.guiderId.toString() : null;
     const punchTimeMs = summary.punchIn?.time ? new Date(summary.punchIn.time).getTime() : Date.now();
     const hasLastValid =
@@ -778,11 +779,13 @@ class TelemetryEngine {
    * Flushes all buffered location_logs via insertMany() and persists dirty DailySummary fields.
    */
   async flushBuffers() {
-    while (this.flushPromise) {
-      await this.flushPromise;
-    }
-    if (this.agentFlushPromises.size > 0) {
-      await Promise.allSettled(Array.from(this.agentFlushPromises.values()));
+    while (this.flushPromise || this.agentFlushPromises.size > 0) {
+      if (this.flushPromise) {
+        await this.flushPromise;
+      }
+      if (this.agentFlushPromises.size > 0) {
+        await Promise.allSettled(Array.from(this.agentFlushPromises.values()));
+      }
     }
     this.pruneExpiredDates();
     if (this.locationBuffer.length === 0 && this.dirtySummaries.size === 0) {
@@ -895,7 +898,8 @@ class TelemetryEngine {
       } catch (err) {
         console.error('[Telemetry] Agent flush error:', err.message);
         const isSchemaError = err.name === 'ValidationError' || err.name === 'CastError';
-        if (!isSchemaError) {
+        const isPartialBulk = err.name === 'MongoBulkWriteError' && err.result?.insertedCount > 0;
+        if (!isSchemaError && !isPartialBulk) {
           this.locationBuffer = agentDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
         }
         throw err;

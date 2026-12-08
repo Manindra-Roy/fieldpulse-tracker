@@ -3,6 +3,7 @@ import * as TaskManager from 'expo-task-manager';
 import * as Battery from 'expo-battery';
 import * as SecureStore from 'expo-secure-store';
 import { apiRequest, getToken } from './api';
+import { recordLiveFix } from './locationFix';
 import {
   deleteQueuedLocations,
   enqueueLocationPoints,
@@ -40,16 +41,16 @@ async function resolveCurrentUserId() {
  * Safe to call concurrently: callers await any active flush so drainAll never returns early.
  */
 export async function flushOfflineLocationQueue({ drainAll = false } = {}) {
-  const preUserId = await resolveCurrentUserId();
   while (activeFlushPromise) {
     await activeFlushPromise.catch(() => {});
-    if (!drainAll || getQueuedLocationCount(preUserId) === 0) {
-      return { flushed: 0, remaining: getQueuedLocationCount(preUserId) };
+    const pendingUid = await resolveCurrentUserId();
+    if (!drainAll || getQueuedLocationCount(pendingUid) === 0) {
+      return { flushed: 0, remaining: getQueuedLocationCount(pendingUid) };
     }
   }
 
   let totalFlushed = 0;
-  let resolvedUserId = preUserId;
+  let resolvedUserId = activeQueueUserId;
 
   const runFlush = async () => {
     try {
@@ -139,22 +140,41 @@ if (!TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK)) {
       batteryPct = null;
     }
 
+    const latestLoc = locations[locations.length - 1];
+    if (latestLoc?.coords) {
+      recordLiveFix(latestLoc.coords, latestLoc.timestamp || Date.now());
+    }
+
     const userId = await resolveCurrentUserId();
     if (!userId) {
       // Do not enqueue unowned GPS points after logout (prevents cross-user queue leaks on shared devices)
       return;
     }
-    const formatted = locations.map((loc) => ({
-      userId,
-      lat: loc.coords.latitude,
-      lng: loc.coords.longitude,
-      accuracy: Number.isFinite(loc.coords.accuracy) ? loc.coords.accuracy : null,
-      speed: Number.isFinite(loc.coords.speed) && loc.coords.speed >= 0 ? loc.coords.speed : 0,
-      heading:
-        Number.isFinite(loc.coords.heading) && loc.coords.heading >= 0 ? loc.coords.heading : null,
-      battery: batteryPct,
-      recordedAt: new Date(loc.timestamp || Date.now()).toISOString(),
-    }));
+    const formatted = locations
+      .filter(
+        (loc) =>
+          loc?.coords &&
+          Number.isFinite(loc.coords.latitude) &&
+          Number.isFinite(loc.coords.longitude) &&
+          Math.abs(loc.coords.latitude) <= 90 &&
+          Math.abs(loc.coords.longitude) <= 180 &&
+          !(loc.coords.latitude === 0 && loc.coords.longitude === 0)
+      )
+      .map((loc) => ({
+        userId,
+        lat: loc.coords.latitude,
+        lng: loc.coords.longitude,
+        accuracy: Number.isFinite(loc.coords.accuracy) ? loc.coords.accuracy : null,
+        speed: Number.isFinite(loc.coords.speed) && loc.coords.speed >= 0 ? loc.coords.speed : 0,
+        heading:
+          Number.isFinite(loc.coords.heading) && loc.coords.heading >= 0
+            ? loc.coords.heading
+            : null,
+        battery: batteryPct,
+        recordedAt: new Date(loc.timestamp || Date.now()).toISOString(),
+      }));
+
+    if (formatted.length === 0) return;
 
     // Write-ahead persistence into SQLite before attempting HTTPS upload
     enqueueLocationPoints(formatted, userId);
@@ -163,12 +183,18 @@ if (!TaskManager.isTaskDefined(BACKGROUND_LOCATION_TASK)) {
 }
 
 export async function requestLocationPermissions() {
-  const fg = await Location.requestForegroundPermissionsAsync();
+  let fg = await Location.getForegroundPermissionsAsync();
+  if (fg.status !== 'granted') {
+    fg = await Location.requestForegroundPermissionsAsync();
+  }
   if (fg.status !== 'granted') {
     throw new Error('Foreground GPS permission is required to punch in.');
   }
 
-  const bg = await Location.requestBackgroundPermissionsAsync();
+  let bg = await Location.getBackgroundPermissionsAsync();
+  if (bg.status !== 'granted') {
+    bg = await Location.requestBackgroundPermissionsAsync();
+  }
   if (bg.status !== 'granted') {
     throw new Error(
       'Background location ("Allow all the time") is required so shift tracking continues when the screen is off.'

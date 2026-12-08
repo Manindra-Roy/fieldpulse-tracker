@@ -3,6 +3,7 @@ require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -23,7 +24,7 @@ const { telemetryEngine } = require('./services/telemetryEngine');
 const { isRealOtpProviderConfigured } = require('./services/otpService');
 const { attachSocketHandlers } = require('./sockets/socketHandler');
 const { getISTDateString } = require('./utils/istDate');
-const { authenticate, authorize, validateJwtSecretOnBoot } = require('./middleware/auth');
+const { authenticate, authorize, validateJwtSecretOnBoot, verifyToken } = require('./middleware/auth');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
 // Route modules
@@ -35,12 +36,15 @@ const pinRoutes = require('./routes/pins');
 const geofenceRoutes = require('./routes/geofences');
 const messageRoutes = require('./routes/messages');
 const reportRoutes = require('./routes/reports');
+const settingsRoutes = require('./routes/settings');
 
 const PORT = Number(process.env.PORT) || 4000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const DASHBOARD_DIST_DIR = path.resolve(__dirname, '../../dashboard/dist');
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const DEFAULT_APK_PATH = path.resolve(PUBLIC_DIR, 'jgm-agent.apk');
+
+const BLOCKED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function stripMongoOperators(value) {
   if (Array.isArray(value)) {
@@ -49,7 +53,7 @@ function stripMongoOperators(value) {
   if (value && typeof value === 'object') {
     const clean = {};
     for (const [key, val] of Object.entries(value)) {
-      if (key.startsWith('$') || key.includes('.')) continue;
+      if (key.startsWith('$') || key.includes('.') || BLOCKED_KEYS.has(key)) continue;
       clean[key] = stripMongoOperators(val);
     }
     return clean;
@@ -118,7 +122,8 @@ const io = new SocketIOServer(server, {
   perMessageDeflate: false, // saves ~100 KB RAM per connected socket
 });
 
-app.set('trust proxy', 1);
+const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS);
+app.set('trust proxy', Number.isFinite(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
 app.set('io', io);
 
 // Security headers with strict CSP (no unsafe-inline scripts; OpenStreetMap & Cloudinary allowlisted)
@@ -184,61 +189,148 @@ app.use((req, _res, next) => {
   return next();
 });
 
+// Normalize IPv6 to /64 subnet so single-host address rotation cannot bypass IP rate limits
+function normalizeIpForRateLimit(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^::ffff:/i, '');
+  if (!ip) return 'unknown';
+  if (net.isIPv6(ip)) {
+    const parts = ip.toLowerCase().split(':');
+    return `${parts.slice(0, 4).join(':')}::/64`;
+  }
+  return ip;
+}
+
+// Only trust CF-Connecting-IP when explicitly deployed behind a locked Cloudflare origin
+const TRUST_CLOUDFLARE_PROXY = process.env.TRUST_CLOUDFLARE_PROXY === 'true';
+
+function getRateLimitClientIp(req) {
+  if (TRUST_CLOUDFLARE_PROXY) {
+    const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cfIp && net.isIP(cfIp)) return normalizeIpForRateLimit(cfIp);
+  }
+  return normalizeIpForRateLimit(req.ip || req.socket?.remoteAddress || 'unknown');
+}
+
+function getUserOrIpRateLimitKey(req) {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) {
+      try {
+        const payload = verifyToken(token);
+        if (payload?.sub) {
+          return `user:${payload.sub}`;
+        }
+      } catch {
+        // Invalid/expired token falls back to client IP bucket
+      }
+    }
+  }
+  return `ip:${getRateLimitClientIp(req)}`;
+}
+
+const ipOnlyKeyGenerator = (req) => `ip:${getRateLimitClientIp(req)}`;
+
 // Layered rate limiters
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: ipOnlyKeyGenerator,
   message: { error: 'Too many authentication attempts. Please wait 15 minutes and try again.' },
 });
 
-const otpRequestLimiter = rateLimit({
+const loginEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    return email ? `email:${email}` : ipOnlyKeyGenerator(req);
+  },
+  message: { error: 'Too many login attempts for this account. Please wait 15 minutes and try again.' },
+});
+
+const changePasswordLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: getUserOrIpRateLimitKey,
+  message: { error: 'Too many password change attempts. Please wait 15 minutes and try again.' },
+});
+
+const uploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getUserOrIpRateLimitKey,
+  message: { error: 'Too many media upload requests. Please wait a few minutes and try again.' },
+});
+
+const otpRequestLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ipOnlyKeyGenerator,
   message: { error: 'Too many OTP requests from this IP. Please wait and try again.' },
 });
 
 const otpVerifyLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 15,
+  max: 25,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: ipOnlyKeyGenerator,
   message: { error: 'Too many OTP verification attempts. Please wait and try again.' },
 });
 
 const exportLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 25,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: getUserOrIpRateLimitKey,
   message: { error: 'Too many report export requests. Please wait a few minutes.' },
 });
 
 const downloadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 30,
+  max: 60,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: ipOnlyKeyGenerator,
   message: { error: 'Too many APK download requests. Please try again shortly.' },
 });
 
 const telemetryLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 600,
+  max: 1200,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: getUserOrIpRateLimitKey,
   message: { error: 'Telemetry batch rate limit exceeded.' },
 });
 
+const API_LIMITER_SKIP_PATHS = new Set([
+  '/locations/batch',
+  '/auth/login',
+  '/auth/otp/request',
+  '/auth/otp/verify',
+  '/auth/change-password',
+]);
+
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 300,
+  max: 1200,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => req.path === '/locations/batch',
+  keyGenerator: getUserOrIpRateLimitKey,
+  skip: (req) => API_LIMITER_SKIP_PATHS.has(req.path),
   message: { error: 'Too many API requests. Please slow down and try again.' },
 });
 
@@ -255,16 +347,16 @@ app.get('/health', (req, res) => {
 // Public Lightweight Android App Version Check Endpoint (GET /api/app/version) — zero DB calls
 app.get('/api/app/version', apiLimiter, (req, res) => {
   const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
-  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.3').trim();
+  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.4').trim();
   const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
   const latestVersionCode =
-    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 18;
+    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 19;
   const parsedMinCode = Number(process.env.MIN_APP_VERSION_CODE);
   const minVersionCode =
     Number.isFinite(parsedMinCode) && parsedMinCode >= 0 ? Math.floor(parsedMinCode) : 0;
   const releaseNotes = (
     process.env.APP_UPDATE_NOTES ||
-    'In-app update checker, Live Voice audio routing, and reliability improvements.'
+    'Fast 1-step photo check-in, reliable indoor/outdoor GPS lock, Android 14/15 crash fixes, and security hardening.'
   ).trim();
 
   res.setHeader('Cache-Control', 'public, max-age=300');
@@ -276,36 +368,6 @@ app.get('/api/app/version', apiLimiter, (req, res) => {
     releaseNotes,
     downloadUrl: `${publicUrl}/download`,
   });
-});
-
-// Detailed Diagnostics (Admin-only)
-app.get('/api/health/details', authenticate, authorize('admin'), (req, res) => {
-  const dbReady = mongoose.connection.readyState === 1;
-  const mem = process.memoryUsage();
-  return res.status(dbReady ? 200 : 503).json({
-    status: dbReady ? 'ok' : 'degraded',
-    service: 'jgm-fieldforce-tracker',
-    domain: process.env.PUBLIC_URL || 'https://track.jgmindustries.in',
-    istDate: getISTDateString(),
-    uptimeSeconds: Math.round(process.uptime()),
-    memoryMb: {
-      rss: Math.round(mem.rss / 1048576),
-      heapUsed: Math.round(mem.heapUsed / 1048576),
-    },
-    dbState: mongoose.connection.readyState,
-    telemetry: telemetryEngine.getStats(),
-    timestamp: new Date().toISOString(),
-  });
-});
-
-// Admin-only on-demand Cloudinary voice cleanup trigger
-app.post('/api/health/cleanup-voice', authenticate, authorize('admin'), async (req, res, next) => {
-  try {
-    const result = await cleanupExpiredVoiceClips();
-    return res.json(result);
-  } catch (err) {
-    return next(err);
-  }
 });
 
 // Signed Android APK Distribution Endpoint (GET /download) per AGENTS.md Rule 5
@@ -338,12 +400,46 @@ app.get('/download', downloadLimiter, (req, res) => {
 
 // Mount REST API Routes with layered rate limiters
 app.use('/api', apiLimiter);
-app.use('/api/auth/login', loginLimiter);
+app.use('/api/auth/login', loginLimiter, loginEmailLimiter);
 app.use('/api/auth/otp/request', otpRequestLimiter);
 app.use('/api/auth/otp/verify', otpVerifyLimiter);
-app.use('/api/auth/change-password', loginLimiter);
+app.use('/api/auth/change-password', changePasswordLimiter);
+app.use('/api/auth/avatar', uploadLimiter);
+app.use('/api/pins/:id/check-in', uploadLimiter);
+app.use('/api/messages/voice', uploadLimiter);
+app.use('/api/messages/voice-broadcast', uploadLimiter);
 app.use('/api/locations/batch', telemetryLimiter);
 app.use('/api/reports/export', exportLimiter);
+
+// Detailed Diagnostics (Admin-only, behind apiLimiter)
+app.get('/api/health/details', authenticate, authorize('admin'), (req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  const mem = process.memoryUsage();
+  return res.status(dbReady ? 200 : 503).json({
+    status: dbReady ? 'ok' : 'degraded',
+    service: 'jgm-fieldforce-tracker',
+    domain: process.env.PUBLIC_URL || 'https://track.jgmindustries.in',
+    istDate: getISTDateString(),
+    uptimeSeconds: Math.round(process.uptime()),
+    memoryMb: {
+      rss: Math.round(mem.rss / 1048576),
+      heapUsed: Math.round(mem.heapUsed / 1048576),
+    },
+    dbState: mongoose.connection.readyState,
+    telemetry: telemetryEngine.getStats(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// Admin-only on-demand Cloudinary voice cleanup trigger (behind apiLimiter)
+app.post('/api/health/cleanup-voice', authenticate, authorize('admin'), async (req, res, next) => {
+  try {
+    const result = await cleanupExpiredVoiceClips();
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/attendance', attendanceRoutes);
@@ -352,6 +448,7 @@ app.use('/api/pins', pinRoutes);
 app.use('/api/geofences', geofenceRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/settings', settingsRoutes);
 
 // API 404 handler (before SPA fallback)
 app.use('/api', notFoundHandler);

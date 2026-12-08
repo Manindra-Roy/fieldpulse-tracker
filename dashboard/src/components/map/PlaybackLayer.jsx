@@ -152,21 +152,35 @@ export default function PlaybackLayer({ playbackData, currentIndex }) {
                       Completed: {formatTimeIST(pin.completedAt)}
                     </div>
                   )}
-                  {pin.leadName && (
+                  {(pin.leadName || pin.outcome) && (
                     <div className="rounded bg-emerald-50 p-1 text-[11px] text-emerald-900">
-                      Lead: <strong>{pin.leadName}</strong>
-                      {pin.outcome ? ` · ${pin.outcome}` : ''}
+                      {pin.leadName ? (
+                        <>
+                          Lead: <strong>{pin.leadName}</strong>
+                          {pin.outcome ? ` · ${pin.outcome}` : ''}
+                        </>
+                      ) : (
+                        <>
+                          Outcome: <strong>{pin.outcome}</strong>
+                        </>
+                      )}
                     </div>
                   )}
-                  {pin.photoUrl && (
-                    <a href={pin.photoUrl} target="_blank" rel="noreferrer" className="block pt-1">
-                      <img
-                        src={pin.photoUrl}
-                        alt="Visit proof"
-                        className="h-20 w-full rounded object-cover border border-slate-200"
-                      />
-                    </a>
-                  )}
+                  {typeof pin.photoUrl === 'string' &&
+                    /^https:\/\//i.test(pin.photoUrl.trim()) && (
+                      <a
+                        href={pin.photoUrl.trim()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block pt-1"
+                      >
+                        <img
+                          src={pin.photoUrl.trim()}
+                          alt="Visit proof"
+                          className="h-20 w-full rounded object-cover border border-slate-200"
+                        />
+                      </a>
+                    )}
                 </div>
               </Popup>
             </CircleMarker>

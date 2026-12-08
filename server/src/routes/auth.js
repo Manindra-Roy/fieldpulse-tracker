@@ -267,6 +267,9 @@ router.post('/fcm-token', authenticate, async (req, res, next) => {
     }
 
     const cleaned = fcmToken.trim();
+    if (cleaned.length < 10 || cleaned.length > 512) {
+      return res.status(400).json({ error: 'Valid fcmToken string is required' });
+    }
     // Clear same device token from any previous account on shared phones
     await User.updateMany(
       { _id: { $ne: req.user._id }, fcmToken: cleaned },

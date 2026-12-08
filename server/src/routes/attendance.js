@@ -10,8 +10,7 @@ const { telemetryEngine } = require('../services/telemetryEngine');
 const { computeRoadSnappedKm } = require('../services/osrmService');
 
 const router = express.Router();
-const punchInInFlight = new Set();
-const punchOutInFlight = new Set();
+const attendanceInFlight = new Set();
 
 function parseOptionalNonNegativeNumber(val) {
   if (val === undefined || val === null || val === '') return null;
@@ -40,10 +39,10 @@ async function findActiveShiftSummary(agentId, todayIST) {
 // POST /api/attendance/punch-in
 router.post('/punch-in', authenticate, authorize('agent', 'guider'), async (req, res, next) => {
   const lockKey = req.user.id;
-  if (punchInInFlight.has(lockKey)) {
-    return res.status(409).json({ error: 'Punch-In is already being processed. Please wait.' });
+  if (attendanceInFlight.has(lockKey)) {
+    return res.status(409).json({ error: 'Another attendance action is already being processed. Please wait.' });
   }
-  punchInInFlight.add(lockKey);
+  attendanceInFlight.add(lockKey);
 
   try {
     const lat = Number(req.body?.lat);
@@ -147,17 +146,17 @@ router.post('/punch-in', authenticate, authorize('agent', 'guider'), async (req,
   } catch (err) {
     return next(err);
   } finally {
-    punchInInFlight.delete(lockKey);
+    attendanceInFlight.delete(lockKey);
   }
 });
 
 // POST /api/attendance/punch-out
 router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req, res, next) => {
   const lockKey = req.user.id;
-  if (punchOutInFlight.has(lockKey)) {
-    return res.status(409).json({ error: 'Punch-Out is already being processed. Please wait.' });
+  if (attendanceInFlight.has(lockKey)) {
+    return res.status(409).json({ error: 'Another attendance action is already being processed. Please wait.' });
   }
-  punchOutInFlight.add(lockKey);
+  attendanceInFlight.add(lockKey);
   let lockedInRam = false;
 
   try {
@@ -201,7 +200,7 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
 
     // Freeze RAM intake before flushing/OSRM so late GPS batches cannot re-hydrate or mutate distance
     const ramState = telemetryEngine.beginPunchOut(req.user.id);
-    lockedInRam = Boolean(ramState);
+    lockedInRam = true;
 
     // Flush any pending buffered GPS points for this agent before OSRM road-snapping
     await telemetryEngine.flushAgentLocations(req.user.id);
@@ -286,7 +285,7 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
     }
     return next(err);
   } finally {
-    punchOutInFlight.delete(lockKey);
+    attendanceInFlight.delete(lockKey);
   }
 });
 

@@ -11,12 +11,12 @@ import {
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { StatusBar } from 'expo-status-bar';
-import * as Location from 'expo-location';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
+import { startReliableForegroundWatch } from '../services/locationFix';
 import { buildGoogleMapsNavUrl, haversineMeters } from '../utils/geo';
 import { COLORS, RADIUS, SHADOW } from '../theme/tokens';
 
@@ -204,21 +204,33 @@ const LEAFLET_HTML = `<!doctype html>
       window.__updateOverlays = function(payload) {
         if (!payload) return;
 
-        // 1. Render Assigned Geofences
+        // 1. Render Assigned Geofences (isolated try/catch so one malformed fence never blocks pins)
         geofenceGroup.clearLayers();
         var fences = Array.isArray(payload.geofences) ? payload.geofences : [];
         for (var fIdx = 0; fIdx < fences.length; fIdx++) {
-          var f = fences[fIdx];
-          var ring = f.geometry && f.geometry.coordinates && f.geometry.coordinates[0];
-          if (Array.isArray(ring) && ring.length >= 3) {
-            var latlngs = ring.map(function(pt) { return [pt[1], pt[0]]; });
-            L.polygon(latlngs, {
-              color: f.color || '#2563eb',
-              weight: 2,
-              dashArray: '6 5',
-              fillColor: f.color || '#2563eb',
-              fillOpacity: 0.08
-            }).bindTooltip(escHtml(f.name || 'Assigned Territory')).addTo(geofenceGroup);
+          try {
+            var f = fences[fIdx];
+            var ring = f && f.geometry && f.geometry.coordinates && f.geometry.coordinates[0];
+            if (Array.isArray(ring) && ring.length >= 3) {
+              var latlngs = [];
+              for (var rIdx = 0; rIdx < ring.length; rIdx++) {
+                var pt = ring[rIdx];
+                if (Array.isArray(pt) && isFinite(pt[1]) && isFinite(pt[0])) {
+                  latlngs.push([pt[1], pt[0]]);
+                }
+              }
+              if (latlngs.length >= 3) {
+                L.polygon(latlngs, {
+                  color: f.color || '#2563eb',
+                  weight: 2,
+                  dashArray: '6 5',
+                  fillColor: f.color || '#2563eb',
+                  fillOpacity: 0.08
+                }).bindTooltip(escHtml(f.name || 'Assigned Territory')).addTo(geofenceGroup);
+              }
+            }
+          } catch (fenceErr) {
+            // Skip malformed geofence
           }
         }
 
@@ -286,6 +298,19 @@ export default function MapScreen({ navigation }) {
   const [gpsRetryNonce, setGpsRetryNonce] = useState(0);
   const [selectedPinId, setSelectedPinId] = useState(null);
   const [loading, setLoading] = useState(true);
+  const renderCrashCountRef = useRef(0);
+  const agentLocRef = useRef(null);
+  const gpsErrorRef = useRef('');
+  agentLocRef.current = agentLoc;
+  gpsErrorRef.current = gpsError;
+
+  const safeInject = useCallback((script) => {
+    try {
+      webViewRef.current?.injectJavaScript(script);
+    } catch {
+      // ignore if WebView is recreating or unmounting
+    }
+  }, []);
 
   // Fail gracefully if external Leaflet CDN hangs instead of spinning forever
   useEffect(() => {
@@ -296,10 +321,10 @@ export default function MapScreen({ navigation }) {
     return () => clearTimeout(t);
   }, [mapReady, webViewError, webViewKey]);
 
-  // Recover GPS watcher when Location Services are enabled from Android Quick Settings
+  // Recover GPS watcher ONLY when GPS wasn't locked or errored (avoids tearing down live watchers on resume)
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
-      if (next === 'active') {
+      if (next === 'active' && (!agentLocRef.current || gpsErrorRef.current)) {
         setGpsRetryNonce((n) => n + 1);
       }
     });
@@ -341,83 +366,46 @@ export default function MapScreen({ navigation }) {
     });
   }, [subscribePinEvents]);
 
-  // Live GPS watcher ONLY while MapScreen tab is focused (prevents continuous background battery drain)
+  // Live GPS watcher ONLY while MapScreen tab is focused (fast indoor Balanced + outdoor High lock)
   useFocusEffect(
     useCallback(() => {
-      let sub = null;
-      let cancelled = false;
-
-      (async () => {
-        try {
-          const fg = await Location.requestForegroundPermissionsAsync();
-          if (fg.status !== 'granted' || cancelled) {
-            if (!cancelled) setGpsError('Location permission needed to show your live position.');
-            return;
-          }
-          const enabled = await Location.hasServicesEnabledAsync();
-          if (!enabled) {
-            if (!cancelled) setGpsError('Turn on device GPS/Location Services.');
-            return;
-          }
-
-          const lastKnown = await Location.getLastKnownPositionAsync({ maxAge: 180000 }).catch(
-            () => null
-          );
-          if (lastKnown?.coords && !cancelled) {
-            setAgentLoc({
-              lat: lastKnown.coords.latitude,
-              lng: lastKnown.coords.longitude,
-              accuracy: lastKnown.coords.accuracy,
-            });
-          }
-
-          const watcher = await Location.watchPositionAsync(
-            { accuracy: Location.Accuracy.High, timeInterval: 4000, distanceInterval: 2 },
-            (pos) => {
-              if (cancelled) return;
-              setGpsError('');
-              setAgentLoc({
-                lat: pos.coords.latitude,
-                lng: pos.coords.longitude,
-                accuracy: pos.coords.accuracy,
-              });
-            }
-          );
-
-          if (cancelled) {
-            watcher.remove();
-          } else {
-            sub = watcher;
-          }
-        } catch (err) {
-          if (!cancelled) setGpsError(err?.message || 'Unable to acquire GPS fix.');
-        }
-      })();
-
-      return () => {
-        cancelled = true;
-        if (sub) sub.remove();
-      };
+      setGpsError('');
+      return startReliableForegroundWatch({
+        timeInterval: 4000,
+        allowStaleSeed: true,
+        promptIfNeeded: true,
+        onLocation: (coords) => {
+          setGpsError('');
+          setAgentLoc({
+            lat: coords.latitude,
+            lng: coords.longitude,
+            accuracy: coords.accuracy,
+          });
+        },
+        onError: (msg) => {
+          setGpsError(msg || 'Unable to acquire GPS fix.');
+        },
+      });
     }, [gpsRetryNonce])
   );
 
   // Split agent GPS marker updates from pins/geofences so 4s GPS ticks never flicker markers
   useEffect(() => {
-    if (!mapReady || !webViewRef.current || !agentLoc) return;
-    webViewRef.current.injectJavaScript(`window.__updateAgent(${JSON.stringify(agentLoc)}); true;`);
-  }, [mapReady, agentLoc]);
+    if (!mapReady || !agentLoc) return;
+    safeInject(`window.__updateAgent && window.__updateAgent(${JSON.stringify(agentLoc)}); true;`);
+  }, [mapReady, agentLoc, safeInject]);
 
   useEffect(() => {
-    if (!mapReady || !webViewRef.current) return;
+    if (!mapReady) return;
     const payload = JSON.stringify({ pins, geofences, selectedPinId });
-    webViewRef.current.injectJavaScript(`window.__updateOverlays(${payload}); true;`);
-  }, [mapReady, pins, geofences, selectedPinId]);
+    safeInject(`window.__updateOverlays && window.__updateOverlays(${payload}); true;`);
+  }, [mapReady, pins, geofences, selectedPinId, safeInject]);
 
   // Switch tile layer in WebView
   useEffect(() => {
-    if (!mapReady || !webViewRef.current) return;
-    webViewRef.current.injectJavaScript(`window.__setTileLayer(${JSON.stringify(tileLayer)}); true;`);
-  }, [mapReady, tileLayer]);
+    if (!mapReady) return;
+    safeInject(`window.__setTileLayer && window.__setTileLayer(${JSON.stringify(tileLayer)}); true;`);
+  }, [mapReady, tileLayer, safeInject]);
 
   const selectedPin = useMemo(
     () => pins.find((p) => p._id === selectedPinId) || null,
@@ -498,6 +486,10 @@ export default function MapScreen({ navigation }) {
         originWhitelist={['https://*', 'about:blank']}
         source={{ html: LEAFLET_HTML, baseUrl: 'https://track.jgmindustries.in' }}
         applicationNameForUserAgent="JGMFieldForce/1.0"
+        onShouldStartLoadWithRequest={(req) => {
+          const url = String(req?.url || '');
+          return url === 'about:blank' || url.startsWith('https://track.jgmindustries.in');
+        }}
         onMessage={handleWebViewMessage}
         onError={() => {
           setMapReady(false);
@@ -505,10 +497,17 @@ export default function MapScreen({ navigation }) {
         }}
         onRenderProcessGone={() => {
           setMapReady(false);
-          setWebViewKey((k) => k + 1);
+          if (renderCrashCountRef.current < 2) {
+            renderCrashCountRef.current += 1;
+            setWebViewKey((k) => k + 1);
+          } else {
+            setWebViewError(true);
+          }
         }}
         javaScriptEnabled
         domStorageEnabled
+        cacheEnabled
+        setSupportMultipleWindows={false}
         mixedContentMode="never"
         style={styles.webview}
       />
@@ -520,6 +519,7 @@ export default function MapScreen({ navigation }) {
           <TouchableOpacity
             style={styles.checkInBtn}
             onPress={() => {
+              renderCrashCountRef.current = 0;
               setWebViewError(false);
               setMapReady(false);
               setWebViewKey((k) => k + 1);
@@ -558,7 +558,18 @@ export default function MapScreen({ navigation }) {
           })}
         </View>
 
-        <View style={styles.statusPill}>
+        <TouchableOpacity
+          style={styles.statusPill}
+          activeOpacity={0.8}
+          onPress={() => {
+            if (!agentLoc || gpsError) {
+              setGpsError('');
+              setGpsRetryNonce((n) => n + 1);
+            } else {
+              safeInject('window.__centerOnAgent && window.__centerOnAgent(); true;');
+            }
+          }}
+        >
           <View
             style={[
               styles.statusDot,
@@ -573,12 +584,12 @@ export default function MapScreen({ navigation }) {
           />
           <Text style={styles.statusPillText}>
             {gpsError
-              ? 'GPS Off'
+              ? 'GPS Off · Tap'
               : agentLoc
                 ? `±${Math.round(agentLoc.accuracy || 10)}m · ${activePinsCount} Pin${activePinsCount === 1 ? '' : 's'}`
                 : 'Locating...'}
           </Text>
-        </View>
+        </TouchableOpacity>
       </View>
 
       {gpsError ? (
@@ -597,14 +608,20 @@ export default function MapScreen({ navigation }) {
       >
         <TouchableOpacity
           style={styles.fab}
-          onPress={() => webViewRef.current?.injectJavaScript('window.__centerOnAgent(); true;')}
+          onPress={() => {
+            if (!agentLoc) {
+              setGpsRetryNonce((n) => n + 1);
+            } else {
+              safeInject('window.__centerOnAgent && window.__centerOnAgent(); true;');
+            }
+          }}
           activeOpacity={0.8}
         >
           <Ionicons name="locate" size={20} color={COLORS.ink} />
         </TouchableOpacity>
         <TouchableOpacity
           style={styles.fab}
-          onPress={() => webViewRef.current?.injectJavaScript('window.__fitAll(); true;')}
+          onPress={() => safeInject('window.__fitAll && window.__fitAll(); true;')}
           activeOpacity={0.8}
         >
           <Ionicons name="scan-outline" size={20} color={COLORS.ink} />
@@ -625,9 +642,13 @@ export default function MapScreen({ navigation }) {
           activeOpacity={0.88}
           onPress={() => {
             setSelectedPinId(nextActivePin._id);
-            webViewRef.current?.injectJavaScript(
-              `window.__focusPin(${nextActivePin.lat}, ${nextActivePin.lng}); true;`
-            );
+            const focusLat = Number(nextActivePin.lat);
+            const focusLng = Number(nextActivePin.lng);
+            if (Number.isFinite(focusLat) && Number.isFinite(focusLng)) {
+              safeInject(
+                `window.__focusPin && window.__focusPin(${focusLat}, ${focusLng}); true;`
+              );
+            }
           }}
         >
           <View style={styles.nextVisitIcon}>

@@ -50,6 +50,7 @@ export function AuthProvider({ children }) {
   const [activeSpeaker, setActiveSpeaker] = useState(null);
   const [nowPlayingVoice, setNowPlayingVoice] = useState(null);
   const [socketVersion, setSocketVersion] = useState(0);
+  const [appSettings, setAppSettings] = useState({ requireVisitOutcomeForm: false });
 
   const pinListenersRef = useRef(new Set());
   const chatListenersRef = useRef(new Set());
@@ -176,6 +177,8 @@ export function AuthProvider({ children }) {
             setUser(cached);
           }
         }
+      } catch {
+        // Recover cleanly if SecureStore or boot hydration throws unexpectedly
       } finally {
         if (!cancelled && sessionEpochRef.current === bootEpoch) setLoading(false);
       }
@@ -194,6 +197,24 @@ export function AuthProvider({ children }) {
     let activeSocket = null;
     registerFcmPushToken();
     const tokenSub = subscribeFcmTokenRotation();
+
+    apiRequest('/api/settings', { timeoutMs: 8000 })
+      .then((res) => {
+        if (!cancelled && res?.settings) {
+          setAppSettings({
+            requireVisitOutcomeForm: Boolean(res.settings.requireVisitOutcomeForm),
+          });
+        }
+      })
+      .catch(() => {});
+
+    const handleAppSettingsUpdated = (nextSettings) => {
+      if (!cancelled && nextSettings && typeof nextSettings === 'object') {
+        setAppSettings({
+          requireVisitOutcomeForm: Boolean(nextSettings.requireVisitOutcomeForm),
+        });
+      }
+    };
 
     const notifyPin = (evt) => {
       setLatestPinEvent(evt);
@@ -300,6 +321,7 @@ export function AuthProvider({ children }) {
 
         sock.on('agent:pin_dispatched', handlePinDispatched);
         sock.on('agent:pin_updated', handlePinUpdated);
+        sock.on('app:settings_updated', handleAppSettingsUpdated);
         sock.on('chat:message', handleChatMessage);
         sock.on('voice:talking', handleVoiceTalking);
         sock.on('voice:clip', handleVoiceClip);
@@ -316,6 +338,7 @@ export function AuthProvider({ children }) {
       if (activeSocket) {
         activeSocket.off('agent:pin_dispatched', handlePinDispatched);
         activeSocket.off('agent:pin_updated', handlePinUpdated);
+        activeSocket.off('app:settings_updated', handleAppSettingsUpdated);
         activeSocket.off('chat:message', handleChatMessage);
         activeSocket.off('voice:talking', handleVoiceTalking);
         activeSocket.off('voice:clip', handleVoiceClip);
@@ -383,10 +406,12 @@ export function AuthProvider({ children }) {
         logout,
         updateUser,
         reconnectSocket,
+        socketVersion,
         registerBeforeLogoutHook,
         setLiveVoiceActiveCheck,
         latestPinEvent,
         latestChatEvent,
+        appSettings,
         subscribePinEvents,
         subscribeChatEvents,
         walkieAutoPlay,

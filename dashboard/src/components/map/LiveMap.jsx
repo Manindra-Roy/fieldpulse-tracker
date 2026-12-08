@@ -425,12 +425,15 @@ export default function LiveMap({
                         onClick={() => onOpenGuiderChat(pin.guiderId)}
                         className="mt-2 w-full rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
                       >
-                        Chat with Guider ({pin.guiderId.name})
+                        Chat with Guider (
+                        {pin.guiderId?.name || guiderNameById?.get(String(pinOwnerId)) || 'Guider'})
                       </button>
                     )}
-                    {pin.leadName && (
+                    {(pin.leadName || pin.outcome || pin.materialsGiven) && (
                       <div className="mt-1.5 rounded bg-emerald-50 p-1.5 text-[11px]">
-                        <div className="font-semibold text-emerald-900">Lead: {pin.leadName}</div>
+                        {pin.leadName && (
+                          <div className="font-semibold text-emerald-900">Lead: {pin.leadName}</div>
+                        )}
                         {pin.outcome && (
                           <div className="text-emerald-800">Outcome: {pin.outcome}</div>
                         )}

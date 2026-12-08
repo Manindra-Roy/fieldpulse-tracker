@@ -577,19 +577,43 @@ export class MobileLiveVoiceClient {
     return entry;
   }
 
+  enqueuePeerSignal(remoteSocketId, entry, fn) {
+    const expectedRoomId = this.roomId;
+    const isAlive = () =>
+      !this.destroyed &&
+      Boolean(expectedRoomId) &&
+      this.roomId === expectedRoomId &&
+      this.peers.get(remoteSocketId) === entry &&
+      entry.pc.signalingState !== 'closed';
+
+    const prev = entry.signalQueue || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (!isAlive()) return;
+        await fn(isAlive);
+      });
+    entry.signalQueue = next;
+    return next;
+  }
+
   async createOfferForPeer(remoteSocketId, { iceRestart = false } = {}) {
     const entry = this.getOrCreatePeer(remoteSocketId);
-    const offer = await entry.pc.createOffer({
-      offerToReceiveAudio: true,
-      offerToReceiveVideo: false,
-      ...(iceRestart ? { iceRestart: true } : {}),
-    });
-    await entry.pc.setLocalDescription(offer);
-    const desc = entry.pc.localDescription;
-    this.socket?.emit('voice_room:signal', {
-      targetSocketId: remoteSocketId,
-      type: 'offer',
-      sdp: { type: desc.type, sdp: desc.sdp },
+    return this.enqueuePeerSignal(remoteSocketId, entry, async (isAlive) => {
+      const offer = await entry.pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: false,
+        ...(iceRestart ? { iceRestart: true } : {}),
+      });
+      if (!isAlive()) return;
+      await entry.pc.setLocalDescription(offer);
+      const desc = entry.pc.localDescription;
+      if (!isAlive() || !desc) return;
+      this.socket?.emit('voice_room:signal', {
+        targetSocketId: remoteSocketId,
+        type: 'offer',
+        sdp: { type: desc.type, sdp: desc.sdp },
+      });
     });
   }
 
@@ -599,34 +623,42 @@ export class MobileLiveVoiceClient {
     const entry = this.getOrCreatePeer(fromSocketId);
     const { pc } = entry;
 
-    if (type === 'offer' && sdp) {
-      const polite = String(this.selfSocketId || '') < String(fromSocketId);
-      if (pc.signalingState !== 'stable') {
-        if (!polite) return;
-        await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
-      }
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-      await this.flushCandidates(entry);
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      const desc = pc.localDescription;
-      this.socket?.emit('voice_room:signal', {
-        targetSocketId: fromSocketId,
-        type: 'answer',
-        sdp: { type: desc.type, sdp: desc.sdp },
-      });
-    } else if (type === 'answer' && sdp) {
-      if (pc.signalingState === 'have-local-offer') {
+    return this.enqueuePeerSignal(fromSocketId, entry, async (isAlive) => {
+      if (type === 'offer' && sdp) {
+        const polite = String(this.selfSocketId || '') < String(fromSocketId);
+        if (pc.signalingState !== 'stable') {
+          if (!polite) return;
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+          if (!isAlive()) return;
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        if (!isAlive()) return;
         await this.flushCandidates(entry);
+        if (!isAlive()) return;
+        const answer = await pc.createAnswer();
+        if (!isAlive()) return;
+        await pc.setLocalDescription(answer);
+        const desc = pc.localDescription;
+        if (!isAlive() || !desc) return;
+        this.socket?.emit('voice_room:signal', {
+          targetSocketId: fromSocketId,
+          type: 'answer',
+          sdp: { type: desc.type, sdp: desc.sdp },
+        });
+      } else if (type === 'answer' && sdp) {
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+          if (!isAlive()) return;
+          await this.flushCandidates(entry);
+        }
+      } else if (type === 'ice-candidate' && candidate) {
+        if (pc.remoteDescription && pc.remoteDescription.type) {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+        } else {
+          entry.pendingCandidates.push(candidate);
+        }
       }
-    } else if (type === 'ice-candidate' && candidate) {
-      if (pc.remoteDescription && pc.remoteDescription.type) {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-      } else {
-        entry.pendingCandidates.push(candidate);
-      }
-    }
+    });
   }
 
   async flushCandidates(entry) {

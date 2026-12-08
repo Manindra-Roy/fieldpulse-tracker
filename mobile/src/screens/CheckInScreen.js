@@ -15,24 +15,27 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import * as Location from 'expo-location';
 import { StatusBar } from 'expo-status-bar';
 import * as ImagePicker from 'expo-image-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
+import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
+import { acquireFastPosition, startReliableForegroundWatch } from '../services/locationFix';
 import { haversineMeters } from '../utils/geo';
 import ProximityRadar from '../components/ProximityRadar';
 import { COLORS, RADIUS, SHADOW } from '../theme/tokens';
 
 const MAX_CHECKIN_DISTANCE_M = 100;
+const PENDING_PICKER_PURPOSE_KEY = 'jgm_pending_picker_purpose';
 const CATEGORY_PRESETS = ['Dealer', 'Retailer', 'Contractor', 'Distributor'];
 const OUTCOME_PRESETS = ['Order Taken', 'Interested', 'Follow-Up', 'Not Available'];
 
 export default function CheckInScreen({ route, navigation }) {
-  const { subscribePinEvents } = useAuth();
+  const { subscribePinEvents, appSettings } = useAuth();
+  const requireOutcomeForm = Boolean(appSettings?.requireVisitOutcomeForm);
   const routePin = route?.params?.pin;
   const [pin, setPin] = useState(routePin || null);
   const [gpsRetryNonce, setGpsRetryNonce] = useState(0);
@@ -45,7 +48,12 @@ export default function CheckInScreen({ route, navigation }) {
   const [distanceMeters, setDistanceMeters] = useState(null);
   const [gpsError, setGpsError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const cameraRef = useRef(null);
+  const currentLocRef = useRef(null);
+  const gpsErrorRef = useRef('');
+  currentLocRef.current = currentLoc;
+  gpsErrorRef.current = gpsError;
 
   // Check-Out form fields
   const [leadName, setLeadName] = useState('');
@@ -73,17 +81,23 @@ export default function CheckInScreen({ route, navigation }) {
     }
   }, [routePin?._id, routePin?.status, routePin?.updatedAt]);
 
-  // Recover photo if Android killed RN Activity while native camera was open (low-RAM OEMs)
+  // Recover photo ONLY if Android killed RN Activity while Check-In native live camera was open
   useEffect(() => {
-    ImagePicker.getPendingResultAsync?.()
-      .then((pending) => {
+    (async () => {
+      try {
+        const purpose = await SecureStore.getItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => null);
+        if (purpose !== 'checkin_camera') return;
+        await SecureStore.deleteItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => {});
+        const pending = await ImagePicker.getPendingResultAsync?.();
         const first = Array.isArray(pending) ? pending[0] : pending;
         const uri = first && !first.canceled ? first.assets?.[0]?.uri : null;
         if (uri) {
-          compressAndStorePhoto(uri).catch(() => {});
+          await compressAndStorePhoto(uri);
         }
-      })
-      .catch(() => {});
+      } catch {
+        // ignore recovery errors
+      }
+    })();
   }, []);
 
   // Subscribe to real-time pin updates (avoids stale latestPinEvent reverting arrived -> assigned)
@@ -96,10 +110,10 @@ export default function CheckInScreen({ route, navigation }) {
     });
   }, [subscribePinEvents, pin?._id]);
 
-  // Auto-restart GPS watcher if user turns on Location Services from Android Quick Settings
+  // Auto-restart GPS watcher ONLY if GPS wasn't locked or errored when returning to foreground
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
-      if (next === 'active') {
+      if (next === 'active' && (!currentLocRef.current || gpsErrorRef.current)) {
         setGpsRetryNonce((n) => n + 1);
       }
     });
@@ -108,58 +122,23 @@ export default function CheckInScreen({ route, navigation }) {
 
   useEffect(() => {
     if (!pin || !Number.isFinite(pin.lat) || !Number.isFinite(pin.lng)) return undefined;
-    let sub = null;
-    let cancelled = false;
     setGpsError('');
-    (async () => {
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status !== 'granted' || cancelled) {
-          if (!cancelled) setGpsError('Location permission denied. Enable GPS to verify distance.');
-          return;
-        }
-        const enabled = await Location.hasServicesEnabledAsync();
-        if (!enabled) {
-          if (!cancelled) setGpsError('Device Location Services are turned off.');
-          return;
-        }
-        const lastKnown = await Location.getLastKnownPositionAsync({ maxAge: 60000 }).catch(() => null);
-        if (lastKnown?.coords && !cancelled) {
-          setCurrentLoc(lastKnown.coords);
-          setDistanceMeters(
-            Math.round(
-              haversineMeters(lastKnown.coords.latitude, lastKnown.coords.longitude, pin.lat, pin.lng)
-            )
-          );
-        }
-        const watcher = await Location.watchPositionAsync(
-          { accuracy: Location.Accuracy.High, timeInterval: 3000, distanceInterval: 2 },
-          (pos) => {
-            if (cancelled) return;
-            setGpsError('');
-            setCurrentLoc(pos.coords);
-            const dist = Math.round(
-              haversineMeters(pos.coords.latitude, pos.coords.longitude, pin.lat, pin.lng)
-            );
-            setDistanceMeters(dist);
-          }
+    return startReliableForegroundWatch({
+      timeInterval: 3000,
+      allowStaleSeed: true,
+      promptIfNeeded: true,
+      onLocation: (coords) => {
+        setGpsError('');
+        setCurrentLoc(coords);
+        const dist = Math.round(
+          haversineMeters(coords.latitude, coords.longitude, pin.lat, pin.lng)
         );
-        if (cancelled) {
-          watcher.remove();
-        } else {
-          sub = watcher;
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setGpsError(err?.message || 'Unable to start GPS watcher. Check Location Services.');
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      if (sub) sub.remove();
-    };
+        setDistanceMeters(dist);
+      },
+      onError: (msg) => {
+        setGpsError(msg || 'Unable to start GPS watcher. Check Location Services.');
+      },
+    });
   }, [pin?.lat, pin?.lng, gpsRetryNonce]);
 
   async function compressAndStorePhoto(rawUri) {
@@ -200,6 +179,7 @@ export default function CheckInScreen({ route, navigation }) {
 
       let result;
       try {
+        await SecureStore.setItemAsync(PENDING_PICKER_PURPOSE_KEY, 'checkin_camera').catch(() => {});
         result = await ImagePicker.launchCameraAsync({
           mediaTypes: ['images'],
           cameraType: ImagePicker.CameraType.back,
@@ -207,9 +187,12 @@ export default function CheckInScreen({ route, navigation }) {
           quality: 0.85,
         });
       } catch (camErr) {
+        await SecureStore.deleteItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => {});
         console.warn('[CheckIn] Native camera fallback to in-app camera:', camErr.message);
         await openInAppCamera();
         return;
+      } finally {
+        await SecureStore.deleteItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => {});
       }
 
       if (result.canceled || !result.assets?.[0]?.uri) {
@@ -262,28 +245,51 @@ export default function CheckInScreen({ route, navigation }) {
   }
 
   async function handleCheckIn() {
-    if (!currentLoc) {
-      Alert.alert('Waiting for GPS', 'Please wait for a high-accuracy GPS lock.');
-      return;
-    }
-    if (distanceMeters === null || distanceMeters > MAX_CHECKIN_DISTANCE_M) {
-      Alert.alert(
-        'Too Far From Pin',
-        `You are currently ${distanceMeters ?? '?'}m away. Move within ${MAX_CHECKIN_DISTANCE_M}m of the pin to check in.`
-      );
-      return;
-    }
+    if (submittingRef.current) return;
     if (!capturedUri) {
       Alert.alert('Photo Required', 'Take a live camera photo at the location before checking in.');
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
+      let locToUse = currentLoc;
+      let distToUse = distanceMeters;
+
+      // Refresh once if no fix yet or fix is older than 60s
+      if (!locToUse || (locToUse.timestamp && Date.now() - locToUse.timestamp > 60000)) {
+        try {
+          const fresh = await acquireFastPosition({ maxCacheAgeMs: 60000, promptIfNeeded: true });
+          if (fresh?.coords) {
+            locToUse = { ...fresh.coords, timestamp: fresh.timestamp || Date.now() };
+            distToUse = Math.round(
+              haversineMeters(locToUse.latitude, locToUse.longitude, pin.lat, pin.lng)
+            );
+            setCurrentLoc(locToUse);
+            setDistanceMeters(distToUse);
+          }
+        } catch {
+          // fall back to existing locToUse if available
+        }
+      }
+
+      if (!locToUse) {
+        Alert.alert('Waiting for GPS', 'Please wait for a GPS lock or move near an open area.');
+        return;
+      }
+      if (distToUse === null || distToUse > MAX_CHECKIN_DISTANCE_M) {
+        Alert.alert(
+          'Too Far From Pin',
+          `You are currently ${distToUse ?? '?'}m away. Move within ${MAX_CHECKIN_DISTANCE_M}m of the pin to check in.`
+        );
+        return;
+      }
+
       const formData = new FormData();
-      formData.append('lat', String(currentLoc.latitude));
-      formData.append('lng', String(currentLoc.longitude));
-      formData.append('accuracy', String(currentLoc.accuracy ?? 15));
+      formData.append('lat', String(locToUse.latitude));
+      formData.append('lng', String(locToUse.longitude));
+      formData.append('accuracy', String(locToUse.accuracy ?? 15));
       formData.append('photo', {
         uri: capturedUri,
         name: `checkin_${pin._id}.jpg`,
@@ -295,10 +301,19 @@ export default function CheckInScreen({ route, navigation }) {
         body: formData,
       });
       setPin(res.pin);
-      Alert.alert('Geo-Verified Check-In', `Checked in at ${res.distanceMeters}m from pin!`);
+      if (res.autoCompleted || res.pin?.status === 'completed') {
+        Alert.alert(
+          'Visit Verified & Completed',
+          `Location & live photo verified at ${res.distanceMeters}m from pin.`,
+          [{ text: 'OK', onPress: () => navigation.goBack() }]
+        );
+      } else {
+        Alert.alert('Geo-Verified Check-In', `Checked in at ${res.distanceMeters}m from pin!`);
+      }
     } catch (err) {
       Alert.alert('Check-In Blocked', err.message || 'Could not complete check-in');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -362,8 +377,8 @@ export default function CheckInScreen({ route, navigation }) {
         keyboardShouldPersistTaps="handled"
       >
         <StatusBar style="dark" backgroundColor={COLORS.surface} />
-        {/* 2-Step Check-In Progress Stepper */}
-        {pin.status !== 'cancelled' && (
+        {/* 2-Step Check-In Progress Stepper (shown only when Visit Outcome Form is enabled or pin is already arrived) */}
+        {pin.status !== 'cancelled' && (requireOutcomeForm || pin.status === 'arrived') && (
           <View style={styles.stepper}>
             <View style={styles.stepItem}>
               <View
@@ -429,7 +444,9 @@ export default function CheckInScreen({ route, navigation }) {
             </Text>
             <Text style={styles.pinSub}>
               {pin.status === 'completed'
-                ? `Completed visit for ${pin.leadName || 'lead'} (${pin.outcome || 'Recorded'}).`
+                ? pin.leadName
+                  ? `Completed visit for ${pin.leadName} (${pin.outcome || 'Recorded'}).`
+                  : `Location & live camera photo verified (${pin.outcome || 'Verified'}).`
                 : pin.remarks || 'This pin assignment was cancelled by your Guider.'}
             </Text>
             <TouchableOpacity style={styles.secondaryBtn} onPress={() => navigation.goBack()}>
@@ -438,7 +455,11 @@ export default function CheckInScreen({ route, navigation }) {
           </View>
         ) : pin.status === 'assigned' ? (
           <View style={styles.card}>
-            <Text style={styles.sectionTitle}>Step 1 · Live Camera Proof (No Gallery)</Text>
+            <Text style={styles.sectionTitle}>
+              {requireOutcomeForm
+                ? 'Step 1 · Live Camera Proof (No Gallery)'
+                : 'Live Camera Proof (No Gallery)'}
+            </Text>
             {capturedUri ? (
               <Image source={{ uri: capturedUri }} style={styles.preview} />
             ) : (
@@ -486,7 +507,11 @@ export default function CheckInScreen({ route, navigation }) {
               ) : (
                 <>
                   <Ionicons name="shield-checkmark" size={17} color="#F59E0B" />
-                  <Text style={styles.primaryBtnText}>Verify Location & Check-In</Text>
+                  <Text style={styles.primaryBtnText}>
+                    {requireOutcomeForm
+                      ? 'Verify Location & Check-In'
+                      : 'Verify Location & Complete Visit'}
+                  </Text>
                 </>
               )}
             </TouchableOpacity>

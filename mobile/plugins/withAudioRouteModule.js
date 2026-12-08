@@ -49,16 +49,14 @@ class AudioRouteModule(reactContext: ReactApplicationContext) :
 
   private fun applySpeakerRoute(audioManager: AudioManager, speakerOn: Boolean) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      val targetType = if (speakerOn) {
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+      if (speakerOn) {
+        val target = audioManager.availableCommunicationDevices
+          .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        if (target != null) {
+          audioManager.setCommunicationDevice(target)
+        }
       } else {
-        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-      }
-      val devices = audioManager.availableCommunicationDevices
-      val target = devices.firstOrNull { it.type == targetType }
-      if (target != null) {
-        audioManager.setCommunicationDevice(target)
-      } else if (!speakerOn) {
+        // Clearing communication device automatically restores Bluetooth/wired headsets or earpiece
         audioManager.clearCommunicationDevice()
       }
     } else {

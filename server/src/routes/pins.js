@@ -5,14 +5,45 @@ const DailySummary = require('../models/DailySummary');
 const User = require('../models/User');
 const { authenticate, authorize } = require('../middleware/auth');
 const { uploadPhoto, verifyImageBuffer } = require('../middleware/upload');
-const { uploadCheckInPhoto } = require('../config/cloudinary');
+const { uploadCheckInPhoto, destroyCloudinaryAssetByUrl } = require('../config/cloudinary');
 const { sendPushToUser } = require('../services/fcmService');
 const { telemetryEngine } = require('../services/telemetryEngine');
+const { getAppSettings } = require('../services/appSettings');
 const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { haversineMeters, isValidLatLng } = require('../utils/geo');
 
 const router = express.Router();
 const MAX_CHECKIN_DISTANCE_METERS = 100;
+const isObjectIdString = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val);
+
+async function preValidateCheckInPin(req, res, next) {
+  try {
+    if (!isObjectIdString(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid pin ID' });
+    }
+    const pin = await DispatchedPin.findById(req.params.id);
+    if (!pin) {
+      return res.status(404).json({ error: 'Dispatched pin not found' });
+    }
+    if (req.user.role === 'agent' && pin.agentId.toString() !== req.user.id) {
+      return res.status(403).json({ error: 'This pin is not assigned to you' });
+    }
+    if (
+      req.user.role === 'guider' &&
+      pin.agentId.toString() !== req.user.id &&
+      pin.guiderId.toString() !== req.user.id
+    ) {
+      return res.status(403).json({ error: 'Cannot check in pins from another team' });
+    }
+    if (pin.status !== 'assigned') {
+      return res.status(400).json({ error: `Cannot check in while pin status is '${pin.status}'` });
+    }
+    req.checkInPin = pin;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+}
 
 // GET /api/pins
 router.get('/', authenticate, async (req, res, next) => {
@@ -159,26 +190,12 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
 router.post(
   '/:id/check-in',
   authenticate,
+  preValidateCheckInPin,
   uploadPhoto.single('photo'),
   async (req, res, next) => {
+    let uploadedPhotoUrl = null;
     try {
-      const pin = await DispatchedPin.findById(req.params.id);
-      if (!pin) {
-        return res.status(404).json({ error: 'Dispatched pin not found' });
-      }
-      if (req.user.role === 'agent' && pin.agentId.toString() !== req.user.id) {
-        return res.status(403).json({ error: 'This pin is not assigned to you' });
-      }
-      if (
-        req.user.role === 'guider' &&
-        pin.agentId.toString() !== req.user.id &&
-        pin.guiderId.toString() !== req.user.id
-      ) {
-        return res.status(403).json({ error: 'Cannot check in pins from another team' });
-      }
-      if (pin.status !== 'assigned') {
-        return res.status(400).json({ error: `Cannot check in while pin status is '${pin.status}'` });
-      }
+      const pin = req.checkInPin;
 
       const lat = Number(req.body?.lat);
       const lng = Number(req.body?.lng);
@@ -209,6 +226,7 @@ router.post(
         }
         const uploaded = await uploadCheckInPhoto(req.file.buffer, imgCheck.mime);
         photoUrl = uploaded.url;
+        uploadedPhotoUrl = uploaded.url;
       } else if (req.body?.photoBase64) {
         const cleanBase64 = String(req.body.photoBase64).replace(/^data:image\/\w+;base64,/, '').trim();
         const buf = Buffer.from(cleanBase64, 'base64');
@@ -221,25 +239,69 @@ router.post(
         }
         const uploaded = await uploadCheckInPhoto(buf, imgCheck.mime);
         photoUrl = uploaded.url;
+        uploadedPhotoUrl = uploaded.url;
       } else {
         return res.status(400).json({ error: 'Live camera check-in photo is required' });
       }
 
+      const { requireVisitOutcomeForm } = await getAppSettings();
+      const autoCompleteVisit = !requireVisitOutcomeForm;
+      const now = new Date();
+      const checkInLoc = { lat, lng, accuracy, distanceMeters };
+
+      const updateSet = autoCompleteVisit
+        ? {
+            status: 'completed',
+            arrivedAt: now,
+            completedAt: now,
+            photoUrl,
+            checkInLocation: checkInLoc,
+            checkOutLocation: checkInLoc,
+            outcome: 'Verified',
+          }
+        : {
+            status: 'arrived',
+            arrivedAt: now,
+            photoUrl,
+            checkInLocation: checkInLoc,
+          };
+
       const updatedPin = await DispatchedPin.findOneAndUpdate(
         { _id: pin._id, status: 'assigned' },
-        {
-          $set: {
-            status: 'arrived',
-            arrivedAt: new Date(),
-            photoUrl,
-            checkInLocation: { lat, lng, accuracy, distanceMeters },
-          },
-        },
+        { $set: updateSet },
         { new: true }
       );
 
       if (!updatedPin) {
+        if (uploadedPhotoUrl) {
+          destroyCloudinaryAssetByUrl(uploadedPhotoUrl).catch(() => {});
+        }
         return res.status(409).json({ error: 'Pin was already checked in or cancelled' });
+      }
+
+      let updatedAgentState = null;
+      if (autoCompleteVisit) {
+        const todayIST = getISTDateString();
+        const yesterdayIST = getYesterdayISTDateString();
+        const updatedToday = await DailySummary.findOneAndUpdate(
+          { agentId: updatedPin.agentId, date: todayIST },
+          { $inc: { visitsCompleted: 1 } }
+        );
+        if (!updatedToday) {
+          await DailySummary.findOneAndUpdate(
+            {
+              agentId: updatedPin.agentId,
+              date: yesterdayIST,
+              'punchIn.time': { $ne: null },
+              'punchOut.time': null,
+            },
+            { $inc: { visitsCompleted: 1 } }
+          );
+        }
+        updatedAgentState = telemetryEngine.incrementVisitsCompleted(
+          updatedPin.agentId.toString(),
+          1
+        );
       }
 
       const populated = await DispatchedPin.findById(updatedPin._id)
@@ -252,9 +314,18 @@ router.post(
         io.to(`guider_${pin.guiderId.toString()}`).emit('guider:pin_updated', populated);
         io.to('admins').emit('guider:pin_updated', populated);
         io.to(`user_${pin.agentId.toString()}`).emit('agent:pin_updated', populated);
+        if (updatedAgentState) {
+          if (updatedAgentState.guiderId) {
+            io.to(`guider_${updatedAgentState.guiderId}`).emit(
+              'guider:agent_moved',
+              updatedAgentState
+            );
+          }
+          io.to('admins').emit('guider:agent_moved', updatedAgentState);
+        }
       }
 
-      return res.json({ pin: populated, distanceMeters });
+      return res.json({ pin: populated, distanceMeters, autoCompleted: autoCompleteVisit });
     } catch (err) {
       return next(err);
     }
@@ -264,6 +335,9 @@ router.post(
 // POST /api/pins/:id/check-out (Completes visit & records lead/outcome/materials)
 router.post('/:id/check-out', authenticate, async (req, res, next) => {
   try {
+    if (!isObjectIdString(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid pin ID' });
+    }
     const existingPin = await DispatchedPin.findById(req.params.id).lean();
     if (!existingPin) {
       return res.status(404).json({ error: 'Dispatched pin not found' });

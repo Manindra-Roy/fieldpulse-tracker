@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, KeyRound, Pencil, Plus, RefreshCw, Search, UserCheck, UserX, X } from 'lucide-react';
+import { Check, ClipboardCheck, KeyRound, Pencil, Plus, RefreshCw, Search, UserCheck, UserX, X } from 'lucide-react';
 import { apiRequest } from '../../api/client';
+import { getSocket } from '../../api/socket';
 import { useAuth } from '../../context/AuthContext';
 import { getInitials } from '../../utils/formatters';
 
@@ -28,6 +29,10 @@ export default function UserManagement({ onUsersChanged }) {
     guiderId: '',
   });
   const [creating, setCreating] = useState(false);
+  const [requireOutcomeForm, setRequireOutcomeForm] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
+  const [savingSetting, setSavingSetting] = useState(false);
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -52,8 +57,11 @@ export default function UserManagement({ onUsersChanged }) {
         return;
       }
       setActiveOtps(data.otps || []);
-    } catch {
-      // non-fatal
+    } catch (err) {
+      if (err?.status === 429) {
+        // Pause auto-polling on rate-limit response
+        setOtpViewerEnabled(false);
+      }
     }
   }
 
@@ -61,13 +69,24 @@ export default function UserManagement({ onUsersChanged }) {
     setLoading(true);
     setError('');
     try {
-      const [usersData, otpData] = await Promise.all([
+      setSettingsError('');
+      const [usersData, otpData, settingsResult] = await Promise.all([
         apiRequest('/api/users?includeInactive=true'),
         apiRequest('/api/auth/active-otps').catch(() => ({ otps: [], enabled: false })),
+        apiRequest('/api/settings')
+          .then((data) => ({ ok: true, data }))
+          .catch((err) => ({ ok: false, error: err?.message || 'Failed to load settings' })),
       ]);
       setUsers(usersData.users || []);
       setActiveOtps(otpData.otps || []);
       setOtpViewerEnabled(Boolean(otpData.enabled));
+      if (settingsResult.ok) {
+        setRequireOutcomeForm(Boolean(settingsResult.data?.settings?.requireVisitOutcomeForm));
+        setSettingsLoaded(true);
+      } else {
+        setSettingsLoaded(false);
+        setSettingsError(settingsResult.error);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -80,12 +99,52 @@ export default function UserManagement({ onUsersChanged }) {
   }, []);
 
   useEffect(() => {
+    const sock = getSocket();
+    if (!sock) return undefined;
+    const handleSettingsUpdated = (next) => {
+      if (next && typeof next === 'object') {
+        setRequireOutcomeForm(Boolean(next.requireVisitOutcomeForm));
+        setSettingsLoaded(true);
+        setSettingsError('');
+      }
+    };
+    sock.on('app:settings_updated', handleSettingsUpdated);
+    return () => sock.off('app:settings_updated', handleSettingsUpdated);
+  }, []);
+
+  useEffect(() => {
     if (!otpViewerEnabled) return undefined;
-    const timer = setInterval(loadActiveOtps, 10000);
+    const timer = setInterval(loadActiveOtps, 30000);
     return () => clearInterval(timer);
   }, [otpViewerEnabled]);
 
   const guiders = users.filter((u) => u.role === 'guider' && u.isActive);
+
+  async function handleToggleOutcomeForm() {
+    if (savingSetting || loading || !settingsLoaded) return;
+    const nextValue = !requireOutcomeForm;
+    setSavingSetting(true);
+    setError('');
+    setNotice('');
+    setSettingsError('');
+    try {
+      const res = await apiRequest('/api/settings', {
+        method: 'PATCH',
+        body: { requireVisitOutcomeForm: nextValue },
+      });
+      const saved = Boolean(res?.settings?.requireVisitOutcomeForm);
+      setRequireOutcomeForm(saved);
+      setNotice(
+        saved
+          ? 'Visit Outcome Form enabled — agents will fill out lead details after photo verification.'
+          : 'Fast 1-Step Verification enabled — live photo + GPS completes visits immediately.'
+      );
+    } catch (err) {
+      setError(err.message || 'Could not update field verification setting');
+    } finally {
+      setSavingSetting(false);
+    }
+  }
 
   async function handleCreate(e) {
     e.preventDefault();
@@ -240,6 +299,65 @@ export default function UserManagement({ onUsersChanged }) {
             </button>
           </div>
         )}
+
+        {/* Admin-Controlled Field Verification Settings */}
+        <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm shadow-slate-900/[0.02]">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#16A34A]">
+                <ClipboardCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Visit Outcome Form After Photo Verification
+                  </h3>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                      !settingsLoaded
+                        ? 'bg-slate-100 text-slate-500'
+                        : requireOutcomeForm
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {!settingsLoaded
+                      ? settingsError
+                        ? 'Unavailable'
+                        : 'Loading...'
+                      : requireOutcomeForm
+                        ? 'ON · 2-Step Form'
+                        : 'OFF · Fast 1-Step'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {settingsError
+                    ? `Could not load current setting (${settingsError}). Click Refresh to retry.`
+                    : requireOutcomeForm
+                      ? 'Agents must fill Lead Name, Outcome, and Remarks after taking a geo-verified photo.'
+                      : 'Fast verification: Live camera photo + 100m GPS lock completes the visit immediately without a second form.'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={requireOutcomeForm}
+              disabled={savingSetting || loading || !settingsLoaded}
+              onClick={handleToggleOutcomeForm}
+              className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+                requireOutcomeForm ? 'bg-[#16A34A]' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                  requireOutcomeForm ? 'translate-x-5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
 
         {/* Active Mobile Login OTPs (Admin view when staff sign in via phone) */}
         {activeOtps.length > 0 && (

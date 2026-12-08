@@ -328,7 +328,8 @@ export default function ProfileScreen({ navigation }) {
       const status = await fetchAppUpdateStatus();
       if (status?.updateAvailable) {
         const notes = status.releaseNotes ? `\n\n${status.releaseNotes}` : '';
-        const url = status.downloadUrl || 'https://track.jgmindustries.in/download';
+        const rawUrl = typeof status.downloadUrl === 'string' ? status.downloadUrl.trim() : '';
+        const url = /^https:\/\//i.test(rawUrl) ? rawUrl : 'https://track.jgmindustries.in/download';
         Alert.alert(
           status.mandatory ? 'Update Required' : 'App Update Available',
           `A newer version (v${status.latestVersion}) is available. You are on v${appVersion}.${notes}`,
@@ -345,7 +346,8 @@ export default function ProfileScreen({ navigation }) {
                 });
               },
             },
-          ]
+          ],
+          { cancelable: !status.mandatory }
         );
       } else {
         Alert.alert('Up to Date', `You are running the latest version (v${appVersion}).`);
@@ -776,7 +778,7 @@ export default function ProfileScreen({ navigation }) {
               value={newPassword}
               onChangeText={setNewPassword}
               secureTextEntry
-              placeholder="Minimum 6 characters"
+              placeholder="Minimum 8 characters"
               placeholderTextColor={COLORS.inkSubtle}
               style={styles.input}
             />

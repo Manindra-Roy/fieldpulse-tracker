@@ -16,6 +16,14 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const avatarInputRef = useRef(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
@@ -123,6 +131,7 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
         method: 'POST',
         body: { currentPassword, newPassword },
       });
+      if (!isMountedRef.current) return;
       if (res?.token) {
         setAuthToken(res.token);
         connectSocket({ forceReconnect: true });
@@ -132,9 +141,11 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
       setConfirmPassword('');
       setMessage(res?.message || 'Password changed successfully.');
     } catch (err) {
-      setError(err.message || 'Could not change password');
+      if (isMountedRef.current) {
+        setError(err.message || 'Could not change password');
+      }
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
   }
 

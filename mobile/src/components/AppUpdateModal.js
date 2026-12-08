@@ -18,7 +18,7 @@ import { COLORS, RADIUS } from '../theme/tokens';
 const CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000; // Re-check at most once every 6 hours on resume
 
 export function getInstalledAppInfo() {
-  const version = Constants.expoConfig?.version || '1.0.0';
+  const version = Constants.nativeAppVersion || Constants.expoConfig?.version || '1.0.0';
   const nativeBuild = Number(Constants.nativeBuildVersion);
   const configCode = Number(Constants.expoConfig?.android?.versionCode);
   const versionCode =
@@ -46,6 +46,11 @@ export async function fetchAppUpdateStatus() {
   const mandatory = Number.isFinite(minCode) && minCode > 0 && installed.versionCode < minCode;
   const updateAvailable = mandatory || latestCode > installed.versionCode;
 
+  const rawDownloadUrl = typeof data?.downloadUrl === 'string' ? data.downloadUrl.trim() : '';
+  const safeDownloadUrl = /^https:\/\//i.test(rawDownloadUrl)
+    ? rawDownloadUrl
+    : 'https://track.jgmindustries.in/download';
+
   return {
     updateAvailable,
     mandatory,
@@ -54,7 +59,7 @@ export async function fetchAppUpdateStatus() {
     latestVersionCode: latestCode,
     minVersionCode: minCode,
     releaseNotes: data?.releaseNotes || '',
-    downloadUrl: data?.downloadUrl || 'https://track.jgmindustries.in/download',
+    downloadUrl: safeDownloadUrl,
   };
 }
 
@@ -103,7 +108,8 @@ export default function AppUpdateModal() {
   if (!visible || !updateInfo) return null;
 
   function handleDownload() {
-    const url = updateInfo.downloadUrl || 'https://track.jgmindustries.in/download';
+    const rawUrl = typeof updateInfo.downloadUrl === 'string' ? updateInfo.downloadUrl.trim() : '';
+    const url = /^https:\/\//i.test(rawUrl) ? rawUrl : 'https://track.jgmindustries.in/download';
     Linking.openURL(url).catch(() => {
       Alert.alert(
         'Unable to Open Link',

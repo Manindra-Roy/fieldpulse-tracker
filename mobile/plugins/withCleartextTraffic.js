@@ -12,6 +12,9 @@ module.exports = function withCleartextTraffic(config) {
     const app = modConfig.modResults.manifest.application?.[0];
     if (app && app.$) {
       app.$['android:usesCleartextTraffic'] = allowCleartext ? 'true' : 'false';
+      // Disable Android Auto Backup so SecureStore Keystore entries never corrupt on device transfer
+      // and offline SQLite GPS telemetry is never backed up in cleartext.
+      app.$['android:allowBackup'] = 'false';
     }
     return modConfig;
   });

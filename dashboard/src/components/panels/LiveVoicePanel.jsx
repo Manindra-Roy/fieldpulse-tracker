@@ -128,7 +128,7 @@ export default function LiveVoicePanel({
             </div>
             <div className="truncate text-[10px] font-semibold text-emerald-700">
               {activeSpeakers.length > 0
-                ? `${activeSpeakers.map((s) => s.name.split(' ')[0]).join(', ')} speaking`
+                ? `${activeSpeakers.map((s) => String(s?.name || 'User').split(' ')[0]).join(', ')} speaking`
                 : `${voiceState.participants.length} live · ${durationText}`}
             </div>
           </div>

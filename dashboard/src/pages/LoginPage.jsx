@@ -34,11 +34,12 @@ export default function LoginPage() {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const isResendCountdownActive = resendSec > 0;
   useEffect(() => {
-    if (resendSec <= 0) return undefined;
+    if (!isResendCountdownActive) return undefined;
     const t = setInterval(() => setResendSec((s) => (s <= 1 ? 0 : s - 1)), 1000);
     return () => clearInterval(t);
-  }, [resendSec]);
+  }, [isResendCountdownActive]);
 
   async function handleSubmit(e) {
     e.preventDefault();

@@ -73,7 +73,7 @@ function markSocketDisconnected(io, actor) {
 }
 
 function buildChatRoomId(userA, userB) {
-  return [userA.toString(), userB.toString()].sort().join('_');
+  return [userA.toString().toLowerCase(), userB.toString().toLowerCase()].sort().join('_');
 }
 
 function createSocketRateLimiter() {
@@ -131,23 +131,24 @@ function evictSocketFromVoiceRoom(io, socket, reason = null) {
 
 async function canSignalPeer(actor, peerId) {
   if (!actor || !peerId || typeof peerId !== 'string') return false;
-  if (peerId === actor.id) return false;
-  if (!mongoose.Types.ObjectId.isValid(peerId)) return false;
+  const normalizedPeerId = peerId.trim().toLowerCase();
+  if (normalizedPeerId === actor.id) return false;
+  if (!/^[0-9a-f]{24}$/.test(normalizedPeerId)) return false;
 
   if (actor.role === 'admin') return true;
 
   if (actor.role === 'agent') {
-    if (actor.guiderId && peerId === actor.guiderId) return true;
-    const peer = await User.findById(peerId).select('role isActive').lean();
+    if (actor.guiderId && normalizedPeerId === actor.guiderId) return true;
+    const peer = await User.findById(normalizedPeerId).select('role isActive').lean();
     return Boolean(peer && peer.isActive && peer.role === 'admin');
   }
 
   if (actor.role === 'guider') {
-    const active = telemetryEngine.activeAgents.get(peerId);
+    const active = telemetryEngine.activeAgents.get(normalizedPeerId);
     if (active) {
       return active.role === 'agent' && active.guiderId === actor.id;
     }
-    const peer = await User.findById(peerId).select('role guiderId isActive').lean();
+    const peer = await User.findById(normalizedPeerId).select('role guiderId isActive').lean();
     if (!peer || !peer.isActive) return false;
     if (peer.role === 'admin') return true;
     return peer.role === 'agent' && Boolean(peer.guiderId && peer.guiderId.toString() === actor.id);
@@ -239,8 +240,9 @@ function attachSocketHandlers(io) {
       })
       .catch(() => {});
 
-    // Track active push-to-talk target so disconnects or target switches clear stuck talking indicators
+    // Track active push-to-talk target & monotonic voice room join sequence
     let activeTalkTarget = null;
+    let voiceJoinSeq = 0;
 
     const emitTalkState = (target, isTalking) => {
       if (!target) return;
@@ -282,7 +284,8 @@ function attachSocketHandlers(io) {
         const { peerId, isTyping } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
         if (!(await canSignalPeer(actor, peerId))) return;
-        io.to(`user_${peerId}`).emit('chat:typing', {
+        if (!socket.connected) return;
+        io.to(`user_${String(peerId).trim().toLowerCase()}`).emit('chat:typing', {
           fromUserId: actor.id,
           fromName: actor.name,
           isTyping: Boolean(isTyping),
@@ -303,8 +306,10 @@ function attachSocketHandlers(io) {
           activeTalkTarget = { isBroadcast: true };
           emitTalkState(activeTalkTarget, true);
         } else if (await canSignalPeer(actor, peerId)) {
+          if (!socket.connected) return;
+          const normalizedPeerId = String(peerId).trim().toLowerCase();
           if (activeTalkTarget) emitTalkState(activeTalkTarget, false);
-          activeTalkTarget = { peerId, isBroadcast: false };
+          activeTalkTarget = { peerId: normalizedPeerId, isBroadcast: false };
           emitTalkState(activeTalkTarget, true);
         }
       } catch {
@@ -317,16 +322,21 @@ function attachSocketHandlers(io) {
       try {
         const { peerId, isBroadcast } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
+        const prevTarget = activeTalkTarget;
+        activeTalkTarget = null;
+        if (prevTarget) {
+          emitTalkState(prevTarget, false);
+        }
         let target = null;
         if (isBroadcast && (actor.role === 'admin' || actor.role === 'guider')) {
-          target = { isBroadcast: true };
+          if (!prevTarget?.isBroadcast) target = { isBroadcast: true };
         } else if (peerId && (await canSignalPeer(actor, peerId))) {
-          target = { peerId, isBroadcast: false };
-        } else {
-          target = activeTalkTarget;
+          const normalizedPeerId = String(peerId).trim().toLowerCase();
+          if (prevTarget?.peerId !== normalizedPeerId) {
+            target = { peerId: normalizedPeerId, isBroadcast: false };
+          }
         }
-        emitTalkState(target, false);
-        activeTalkTarget = null;
+        if (target) emitTalkState(target, false);
       } catch {
         if (activeTalkTarget) {
           emitTalkState(activeTalkTarget, false);
@@ -355,12 +365,16 @@ function attachSocketHandlers(io) {
         if (typeof ack === 'function') ack({ ok: false, error: 'Too many voice channel requests' });
         return;
       }
+      const myJoinSeq = ++voiceJoinSeq;
       try {
         const { roomId, muted = false, deafened = false } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
         const access = await voiceRooms.canJoinRoom(actor, roomId);
-        // Abort if socket disconnected while awaiting DB room access check (prevents ghost room slots)
-        if (!socket.connected) return;
+        // Abort if socket disconnected or superseded by a newer join/leave while awaiting DB room check
+        if (!socket.connected || myJoinSeq !== voiceJoinSeq) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'Join request superseded' });
+          return;
+        }
         if (!access.ok) {
           socket.emit('voice_room:error', { error: access.error });
           if (typeof ack === 'function') ack({ ok: false, error: access.error });
@@ -433,6 +447,7 @@ function attachSocketHandlers(io) {
     });
 
     socket.on('voice_room:leave', (ack) => {
+      voiceJoinSeq += 1;
       try {
         const left = leaveCurrentVoiceRoom();
         socket.emit('voice_room:left', { roomId: left?.roomId || null });

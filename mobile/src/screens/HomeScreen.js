@@ -15,7 +15,6 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import * as Location from 'expo-location';
 import * as Battery from 'expo-battery';
 import * as SecureStore from 'expo-secure-store';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -24,6 +23,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { useLiveVoice } from '../context/LiveVoiceContext';
 import { apiRequest } from '../services/api';
+import { acquireFastPosition } from '../services/locationFix';
 import {
   flushOfflineLocationQueue,
   hasBackgroundLocationPermission,
@@ -279,7 +279,11 @@ export default function HomeScreen({ navigation }) {
   const [slidingShift, setSlidingShift] = useState(false);
   const [sliderResetNonce, setSliderResetNonce] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const punchingInRef = useRef(false);
   const punchingOutRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const lastRefreshTsRef = useRef(0);
 
   const batteryProfile = getOemBatteryProfile();
 
@@ -291,13 +295,19 @@ export default function HomeScreen({ navigation }) {
     return () => clearInterval(t);
   }, [isShiftLive]);
 
-  const refreshState = useCallback(async () => {
+  const refreshState = useCallback(async ({ force = false } = {}) => {
+    const now = Date.now();
+    if (!force && (refreshInFlightRef.current || now - lastRefreshTsRef.current < 3000)) return;
+    const reqSeq = ++refreshSeqRef.current;
+    refreshInFlightRef.current = true;
+    lastRefreshTsRef.current = now;
     try {
       const [data, isTracking, pinsRes] = await Promise.all([
         apiRequest('/api/attendance/today'),
         isBackgroundTrackingActive(),
         apiRequest('/api/pins?mine=true').catch(() => ({ pins: [] })),
       ]);
+      if (reqSeq !== refreshSeqRef.current) return null;
       setTodayData(data);
       setTrackingActive(isTracking);
       setOfflineCount(getQueuedLocationCount(user?.id));
@@ -313,13 +323,13 @@ export default function HomeScreen({ navigation }) {
         ).catch(() => {});
       }
 
-      if (punchingOutRef.current) {
-        return;
+      if (punchingOutRef.current || punchingInRef.current) {
+        return data;
       }
 
       if (data?.punchedIn && !isTracking) {
         const bgGranted = await hasBackgroundLocationPermission();
-        if (bgGranted && !punchingOutRef.current) {
+        if (bgGranted && !punchingOutRef.current && reqSeq === refreshSeqRef.current) {
           setNeedsBgPermission(false);
           startBackgroundTracking({ skipPermissionPrompt: true })
             .then((started) => setTrackingActive(Boolean(started)))
@@ -336,7 +346,9 @@ export default function HomeScreen({ navigation }) {
       } else {
         setNeedsBgPermission(false);
       }
+      return data;
     } catch (err) {
+      if (reqSeq !== refreshSeqRef.current) return null;
       console.warn('[Home] Failed to refresh shift status:', err.message);
       try {
         const raw = await SecureStore.getItemAsync(CACHED_SHIFT_KEY);
@@ -350,8 +362,12 @@ export default function HomeScreen({ navigation }) {
       } catch {
         // ignore cache read error
       }
+      return null;
     } finally {
-      setLoading(false);
+      if (reqSeq === refreshSeqRef.current) {
+        refreshInFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [user?.id]);
 
@@ -363,7 +379,7 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     return subscribePinEvents(() => {
-      refreshState();
+      refreshState({ force: true });
     });
   }, [subscribePinEvents, refreshState]);
 
@@ -387,44 +403,8 @@ export default function HomeScreen({ navigation }) {
     return () => sub.remove();
   }, [refreshState, batteryProfile.isAggressiveOem]);
 
-  async function getTimedPosition(accuracy, timeoutMs) {
-    let timerId;
-    try {
-      return await Promise.race([
-        Location.getCurrentPositionAsync({ accuracy }),
-        new Promise((_, reject) => {
-          timerId = setTimeout(() => reject(new Error('GPS_TIMEOUT')), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timerId) clearTimeout(timerId);
-    }
-  }
-
   async function captureCurrentGpsAndBattery() {
-    const fg = await Location.requestForegroundPermissionsAsync();
-    if (fg.status !== 'granted') {
-      throw new Error('Location permission is required for geo-attendance.');
-    }
-
-    const servicesEnabled = await Location.hasServicesEnabledAsync();
-    if (!servicesEnabled) {
-      throw new Error('Device GPS/Location Services are turned off. Please enable Location.');
-    }
-
-    let pos = null;
-    try {
-      pos = await getTimedPosition(Location.Accuracy.High, 12000);
-    } catch {
-      pos = await Location.getLastKnownPositionAsync({ maxAge: 180000 });
-      if (!pos) {
-        pos = await getTimedPosition(Location.Accuracy.Balanced, 10000).catch(() => null);
-      }
-    }
-
-    if (!pos?.coords) {
-      throw new Error('Unable to acquire GPS fix. Step near a window or enable High Accuracy GPS.');
-    }
+    const pos = await acquireFastPosition({ maxCacheAgeMs: 180000, promptIfNeeded: true });
 
     let batteryPct = null;
     try {
@@ -442,6 +422,7 @@ export default function HomeScreen({ navigation }) {
   }
 
   async function handlePunchIn() {
+    punchingInRef.current = true;
     setActionLoading(true);
     let punchedInOnServer = false;
     try {
@@ -455,11 +436,13 @@ export default function HomeScreen({ navigation }) {
       await startBackgroundTracking();
       setTrackingActive(true);
       setNeedsBgPermission(false);
-      await refreshState();
+      punchingInRef.current = false;
+      await refreshState({ force: true });
       Alert.alert('Shift Started', 'You are now online with live background GPS tracking.');
     } catch (err) {
+      punchingInRef.current = false;
       if (punchedInOnServer) {
-        await refreshState();
+        await refreshState({ force: true });
         Alert.alert(
           'Punched In (GPS Warning)',
           `Your shift started, but background GPS could not start: ${err.message || 'Check permissions'}`
@@ -468,6 +451,7 @@ export default function HomeScreen({ navigation }) {
         Alert.alert('Punch-In Failed', err.message || 'Could not complete Punch-In');
       }
     } finally {
+      punchingInRef.current = false;
       setActionLoading(false);
     }
   }
@@ -501,14 +485,15 @@ export default function HomeScreen({ navigation }) {
                 body: gps,
               });
               punchingOutRef.current = false;
-              await refreshState();
+              await refreshState({ force: true });
               Alert.alert(
                 'Shift Completed',
                 `Final Mileage: ${res.summary?.roadSnappedKm ?? 0} km (${res.osrm?.mileageSource || 'verified'}).`
               );
             } catch (err) {
               punchingOutRef.current = false;
-              if (stoppedTracking) {
+              const reconciled = await refreshState({ force: true });
+              if (stoppedTracking && (!reconciled || reconciled.punchedIn)) {
                 startBackgroundTracking({ skipPermissionPrompt: true })
                   .then((ok) => setTrackingActive(Boolean(ok)))
                   .catch(() => {});
@@ -596,7 +581,7 @@ export default function HomeScreen({ navigation }) {
         refreshControl={
           <RefreshControl
             refreshing={loading}
-            onRefresh={refreshState}
+            onRefresh={() => refreshState({ force: true })}
             tintColor={BRAND_GREEN}
             colors={[BRAND_GREEN]}
           />

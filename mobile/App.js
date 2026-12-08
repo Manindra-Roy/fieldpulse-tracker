@@ -101,7 +101,7 @@ function MainTabs() {
         tabBar={(props) => <FloatingTabBar {...props} />}
         screenOptions={{
           headerShown: false,
-          animation: 'fade',
+          animation: 'none',
         }}
       >
         <Tab.Screen name="Shift" component={HomeScreen} options={{ title: 'Home' }} />
@@ -142,7 +142,7 @@ function RootNavigator({ fontsReady }) {
       data.type === 'VOICE_MESSAGE' ||
       data.type === 'VOICE_BROADCAST'
     ) {
-      navigationRef.navigate('Chat');
+      navigationRef.navigate('Chat', { tab: 'chat', ts: Date.now() });
     }
   }, []);
 

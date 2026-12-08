@@ -176,8 +176,9 @@ router.get(
         return res.status(403).json({ error: 'Agent does not belong to your team' });
       }
 
+      const canonicalAgentId = agent._id.toString();
       // Flush buffered points for this agent so playback reflects real-time trail
-      await telemetryEngine.flushAgentLocations(agentId);
+      await telemetryEngine.flushAgentLocations(canonicalAgentId);
 
       const [points, summary, pins] = await Promise.all([
         LocationLog.find({ agentId, date })

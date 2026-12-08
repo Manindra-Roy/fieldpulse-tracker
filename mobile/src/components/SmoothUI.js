@@ -7,18 +7,16 @@ import {
   Pressable,
   StyleSheet,
   Text,
-  UIManager,
   View,
 } from 'react-native';
-
-if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
-  UIManager.setLayoutAnimationEnabledExperimental(true);
-}
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 const LUXURY_EASE = Easing.bezier(0.22, 1, 0.36, 1);
 
 export function triggerSmoothLayout() {
+  // Experimental LayoutAnimation on Android Paper (RN 0.76) causes native UI crashes
+  // alongside WebView and react-native-screens; keep it iOS-only.
+  if (Platform.OS !== 'ios') return;
   LayoutAnimation.configureNext({
     duration: 220,
     create: {

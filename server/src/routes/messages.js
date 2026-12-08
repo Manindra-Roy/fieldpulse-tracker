@@ -95,7 +95,7 @@ router.get('/:peerId', authenticate, async (req, res, next) => {
     }
 
     const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 100));
-    const roomId = buildChatRoomId(req.user.id, peerId);
+    const roomId = buildChatRoomId(req.user.id, peer._id.toString());
 
     // Include org-wide Admin voice broadcasts only from active Admins (never leak old guider broadcasts)
     const includeAdminBroadcasts =
@@ -150,7 +150,7 @@ router.patch('/:peerId/read', authenticate, async (req, res, next) => {
       return res.status(403).json({ error: 'Not authorized to access chat with this user' });
     }
 
-    const roomId = buildChatRoomId(req.user.id, peerId);
+    const roomId = buildChatRoomId(req.user.id, peer._id.toString());
     const includeAdminBroadcasts =
       (req.user.role === 'agent' && peer.role === 'guider') ||
       (req.user.role === 'guider' && peer.role === 'admin');
@@ -185,7 +185,7 @@ router.post('/', authenticate, async (req, res, next) => {
       return res.status(400).json({ error: 'recipientId and non-empty text are required' });
     }
 
-    if (!mongoose.Types.ObjectId.isValid(recipientId)) {
+    if (typeof recipientId !== 'string' || !/^[0-9a-fA-F]{24}$/.test(recipientId)) {
       return res.status(400).json({ error: 'Invalid recipientId' });
     }
 
@@ -198,8 +198,8 @@ router.post('/', authenticate, async (req, res, next) => {
     }
 
     const validPinId =
-      typeof pinId === 'string' && mongoose.Types.ObjectId.isValid(pinId) ? pinId : null;
-    const roomId = buildChatRoomId(req.user.id, recipientId);
+      typeof pinId === 'string' && /^[0-9a-fA-F]{24}$/.test(pinId) ? pinId : null;
+    const roomId = buildChatRoomId(req.user.id, recipient._id.toString());
     const created = await Message.create({
       roomId,
       senderId: req.user._id,
@@ -290,8 +290,8 @@ router.post('/voice', authenticate, uploadVoice.single('audio'), async (req, res
       Math.max(1, Math.round(Number.isFinite(rawDur) && rawDur > 0 ? rawDur : Number.isFinite(uploadedDur) ? uploadedDur : 1))
     );
     const validPinId =
-      typeof pinId === 'string' && mongoose.Types.ObjectId.isValid(pinId) ? pinId : null;
-    const roomId = buildChatRoomId(req.user.id, recipientId);
+      typeof pinId === 'string' && /^[0-9a-fA-F]{24}$/.test(pinId) ? pinId : null;
+    const roomId = buildChatRoomId(req.user.id, recipient._id.toString());
 
     const created = await Message.create({
       roomId,

@@ -27,6 +27,7 @@ const INITIAL_STATE = {
 export function LiveVoiceProvider({ children }) {
   const {
     user,
+    socketVersion,
     clearNowPlayingVoice,
     registerBeforeLogoutHook,
     setLiveVoiceActiveCheck,
@@ -85,6 +86,7 @@ export function LiveVoiceProvider({ children }) {
       boundSocket?.emit('voice_room:list');
     };
 
+    let poll = null;
     const bindIfReady = () => {
       const sock = getMobileSocket();
       if (!sock || sock === boundSocket) return;
@@ -101,14 +103,20 @@ export function LiveVoiceProvider({ children }) {
       if (sock.connected) {
         sock.emit('voice_room:list');
       }
+      if (poll) {
+        clearInterval(poll);
+        poll = null;
+      }
     };
 
     bindIfReady();
-    // AuthContext connects socket asynchronously right after login; attach cleanly once ready
-    const poll = setInterval(bindIfReady, 1000);
+    // AuthContext connects socket asynchronously right after login; stop polling once bound
+    if (!boundSocket) {
+      poll = setInterval(bindIfReady, 1000);
+    }
 
     return () => {
-      clearInterval(poll);
+      if (poll) clearInterval(poll);
       if (boundSocket) {
         boundSocket.off('voice_room:presence', handlePresence);
         boundSocket.off('voice_room:room_update', handleRoomUpdate);
@@ -117,7 +125,7 @@ export function LiveVoiceProvider({ children }) {
       clientRef.current?.leaveRoom();
       clientRef.current?.detachSocket();
     };
-  }, [user?.id]);
+  }, [user?.id, socketVersion]);
 
   const refreshRooms = useCallback(() => {
     const sock = getMobileSocket();

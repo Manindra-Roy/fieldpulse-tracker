@@ -1,12 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   Keyboard,
-  LayoutAnimation,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
-  UIManager,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -14,10 +11,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { useLiveVoice } from '../context/LiveVoiceContext';
 import { PulsingDot } from './SmoothUI';
 import { COLORS, SHADOW } from '../theme/tokens';
-
-if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
-  UIManager.setLayoutAnimationEnabledExperimental(true);
-}
 
 const TAB_META = {
   Shift: { label: 'Home', active: 'grid', inactive: 'grid-outline' },
@@ -71,10 +64,6 @@ export default function FloatingTabBar({ state, descriptors, navigation }) {
               canPreventDefault: true,
             });
             if (!isFocused && !event.defaultPrevented) {
-              LayoutAnimation.configureNext({
-                duration: 210,
-                update: { type: LayoutAnimation.Types.easeInEaseOut },
-              });
               navigation.navigate(route.name, route.params);
             }
           };
