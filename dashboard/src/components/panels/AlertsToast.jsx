@@ -7,8 +7,8 @@ export default function AlertsToast({ alerts, chatOpen = false, onDismiss, onDis
 
   return (
     <div
-      className={`pointer-events-none fixed top-16 z-[1050] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 transition-all ${
-        chatOpen ? 'right-4 sm:right-[400px]' : 'right-4'
+      className={`pointer-events-none absolute top-3 z-[1050] flex left-3 right-3 flex-col gap-2 transition-all sm:left-auto sm:w-80 ${
+        chatOpen ? 'sm:right-[400px]' : 'sm:right-4'
       }`}
     >
       {alerts.length > 1 && onDismissAll && (

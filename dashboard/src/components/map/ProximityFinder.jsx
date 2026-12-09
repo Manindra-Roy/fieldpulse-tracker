@@ -51,13 +51,18 @@ export function ProximityMapOverlay({ targetPoint, nearestAgents }) {
 export default function ProximityFinderCard({
   targetPoint,
   nearestAgents,
+  voiceHudVisible = false,
   onClear,
   onDispatchToAgent,
 }) {
   if (!targetPoint) return null;
 
   return (
-    <div className="absolute bottom-4 right-4 z-[900] w-80 rounded-2xl border border-slate-200 bg-white/95 p-3.5 shadow-xl shadow-slate-900/10 backdrop-blur">
+    <div
+      className={`absolute left-3 right-3 z-[920] max-h-[46dvh] overflow-y-auto rounded-2xl border border-slate-200 bg-white/95 p-3.5 shadow-xl shadow-slate-900/10 backdrop-blur sm:bottom-4 sm:left-auto sm:right-4 sm:max-h-[55dvh] sm:w-80 ${
+        voiceHudVisible ? 'bottom-32' : 'bottom-16'
+      }`}
+    >
       <div className="flex items-center justify-between">
         <div>
           <h4 className="text-xs font-extrabold uppercase tracking-wider text-emerald-700">

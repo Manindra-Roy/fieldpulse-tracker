@@ -9,7 +9,7 @@ function AppShell() {
 
   if (loading) {
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F8F6] text-sm font-medium text-slate-500">
+      <div className="flex h-dvh-screen flex-col items-center justify-center gap-3 bg-[#F6F8F6] px-6 text-center text-sm font-medium text-slate-500">
         <BrandMark size={44} />
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
           <span className="h-2 w-2 animate-ping rounded-full bg-[#16A34A]" />
@@ -39,7 +39,7 @@ class DashboardErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#F6F8F6] p-6 text-center text-slate-800">
+        <div className="flex h-dvh-screen flex-col items-center justify-center gap-3 bg-[#F6F8F6] p-6 text-center text-slate-800">
           <BrandMark size={44} />
           <h1 className="text-base font-bold text-slate-900">Something went wrong</h1>
           <p className="max-w-md text-xs text-slate-500">{this.state.message}</p>

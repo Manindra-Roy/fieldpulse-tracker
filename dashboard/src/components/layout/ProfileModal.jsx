@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Check, KeyRound, Loader2, Phone, Shield, Trash2, User, X } from 'lucide-react';
+import { Camera, Check, KeyRound, Loader2, Phone, Shield, Smartphone, Trash2, User, X } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../../api/client';
 import { connectSocket } from '../../api/socket';
 import { getInitials } from '../../utils/formatters';
@@ -150,10 +150,10 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
   }
 
   return (
-    <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/15">
-        <div className="flex items-center justify-between border-b border-slate-200/90 bg-[#FAFBF9] px-5 py-4">
-          <div className="flex items-center gap-3">
+    <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-900/40 p-3 backdrop-blur-sm sm:p-4">
+      <div className="flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/15">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/90 bg-[#FAFBF9] px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               onClick={() => avatarInputRef.current?.click()}
@@ -181,9 +181,9 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
               onChange={handleAvatarChange}
               className="hidden"
             />
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">{user.name}</h3>
-              <p className="text-[11px] font-medium text-slate-500">
+            <div className="min-w-0">
+              <h3 className="truncate text-sm font-bold text-slate-900">{user.name}</h3>
+              <p className="truncate text-[11px] font-medium text-slate-500">
                 {user.email} • <span className="capitalize font-semibold text-[#16A34A]">{user.role}</span>
               </p>
               <div className="mt-1 flex items-center gap-2.5">
@@ -223,7 +223,7 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
           </button>
         </div>
 
-        <div className="flex border-b border-slate-200/80 bg-white px-5 pt-2.5">
+        <div className="flex shrink-0 border-b border-slate-200/80 bg-white px-4 pt-2.5 sm:px-5">
           {[
             { key: 'profile', label: 'Account Details', icon: User },
             { key: 'password', label: 'Security', icon: KeyRound },
@@ -252,19 +252,19 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
           })}
         </div>
 
-        <div className="p-5">
+        <div className="overflow-y-auto p-4 sm:p-5">
           {tab === 'profile' ? (
             <form onSubmit={handleSaveProfile} className="space-y-4">
               <div className="grid grid-cols-2 gap-3 rounded-2xl border border-emerald-100 bg-[#F3FAF2] p-3 text-xs">
-                <div>
+                <div className="min-w-0">
                   <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                     Employee Code
                   </div>
-                  <div className="mt-0.5 font-mono font-bold text-slate-900">
+                  <div className="mt-0.5 truncate font-mono font-bold text-slate-900">
                     {user.employeeCode || '—'}
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
                     Access Role
                   </div>
@@ -288,7 +288,7 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
               <div>
                 <label className="block text-xs font-semibold text-slate-700">Phone Number</label>
                 <div className="relative mt-1.5">
-                  <Phone className="pointer-events-none absolute left-3 top-3 h-3.5 w-3.5 text-slate-400" />
+                  <Phone className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
                     value={phone}
@@ -326,6 +326,15 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
                   {saving ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
+
+              <a
+                href="/download"
+                download="jgm-agent.apk"
+                className="flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-[#F3FAF2] px-3.5 py-2.5 text-xs font-bold text-emerald-800 transition hover:bg-emerald-100/70 lg:hidden"
+              >
+                <Smartphone className="h-4 w-4 text-[#16A34A]" />
+                Download Signed Android App (.apk)
+              </a>
             </form>
           ) : (
             <form onSubmit={handleChangePassword} className="space-y-3.5">
@@ -395,18 +404,6 @@ export default function ProfileModal({ isOpen, user, onClose, onProfileUpdated }
               </div>
             </form>
           )}
-        </div>
-
-        <div className="border-t border-slate-100 bg-[#F8FAF8] px-5 py-2.5 text-center text-[11px] text-slate-400">
-          Architected by{' '}
-          <a
-            href="https://manindra.in"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="font-semibold text-slate-600 transition hover:text-[#16A34A]"
-          >
-            manindra.in
-          </a>
         </div>
       </div>
     </div>

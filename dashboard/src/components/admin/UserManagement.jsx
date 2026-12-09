@@ -263,11 +263,11 @@ export default function UserManagement({ onUsersChanged }) {
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F6F8F6] p-6">
-      <div className="mx-auto max-w-6xl space-y-6">
-        <div className="flex items-center justify-between">
+    <div className="h-full overflow-y-auto bg-[#F6F8F6] p-3.5 pb-20 sm:p-6">
+      <div className="mx-auto max-w-6xl space-y-4 sm:space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-extrabold tracking-tight text-slate-900">
+            <h2 className="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg">
               Personnel &amp; Team Directory
             </h2>
             <p className="mt-0.5 text-xs font-medium text-slate-500">
@@ -277,7 +277,7 @@ export default function UserManagement({ onUsersChanged }) {
           <button
             type="button"
             onClick={loadUsers}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm shadow-slate-900/[0.02] transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-sm shadow-slate-900/[0.02] transition hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh
@@ -301,9 +301,9 @@ export default function UserManagement({ onUsersChanged }) {
         )}
 
         {/* Admin-Controlled Field Verification Settings */}
-        <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm shadow-slate-900/[0.02]">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
+        <div className="rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-sm shadow-slate-900/[0.02] sm:p-4">
+          <div className="flex items-start justify-between gap-3 sm:items-center sm:gap-4">
+            <div className="flex min-w-0 items-start gap-3">
               <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-[#16A34A]">
                 <ClipboardCheck className="h-4 w-4" />
               </div>
@@ -399,7 +399,7 @@ export default function UserManagement({ onUsersChanged }) {
         {/* Create User Form */}
         <form
           onSubmit={handleCreate}
-          className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+          className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] sm:p-5"
         >
           <h3 className="mb-3.5 flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-[#16A34A]">
             <Plus className="h-3.5 w-3.5" />
@@ -490,7 +490,7 @@ export default function UserManagement({ onUsersChanged }) {
               Team Directory ({filteredUsers.length})
             </span>
             <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 value={search}
@@ -500,7 +500,142 @@ export default function UserManagement({ onUsersChanged }) {
               />
             </div>
           </div>
-          <div className="overflow-x-auto">
+          {/* Mobile Card Directory (< md) */}
+          <div className="divide-y divide-slate-100 md:hidden">
+            {loading ? (
+              <div className="px-4 py-10 text-center text-xs text-slate-500">
+                Loading directory...
+              </div>
+            ) : filteredUsers.length === 0 ? (
+              <div className="px-4 py-10 text-center text-xs text-slate-500">
+                No matching team members found.
+              </div>
+            ) : (
+              filteredUsers.map((u) => (
+                <div key={u.id} className="space-y-3 p-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-emerald-200/80 bg-emerald-50 text-[11px] font-bold text-emerald-800">
+                        {u.avatarUrl ? (
+                          <img
+                            src={u.avatarUrl}
+                            alt={u.name}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          getInitials(u.name)
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-bold text-slate-900">{u.name}</span>
+                          <span
+                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider ${
+                              u.role === 'admin'
+                                ? 'border-orange-200 bg-orange-50 text-[#C2571A]'
+                                : u.role === 'guider'
+                                  ? 'border-sky-200 bg-sky-50 text-sky-700'
+                                  : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {u.role}
+                          </span>
+                        </div>
+                        <div className="truncate text-[11px] font-medium text-slate-500">
+                          {u.email}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10.5px] font-mono text-slate-400">
+                          <span>{u.employeeCode || '—'}</span>
+                          <span>•</span>
+                          <span>{u.phone || 'No phone'}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        u.isActive
+                          ? 'bg-emerald-50 text-[#16A34A]'
+                          : 'bg-red-50 text-red-600'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          u.isActive ? 'bg-[#16A34A]' : 'bg-red-500'
+                        }`}
+                      />
+                      {u.isActive ? 'Active' : 'Inactive'}
+                    </span>
+                  </div>
+
+                  {u.role === 'agent' && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 bg-[#FAFBF9] px-2.5 py-1.5">
+                      <span className="text-[10.5px] font-semibold text-slate-500">
+                        Assigned Guider
+                      </span>
+                      <select
+                        value={u.guiderId || ''}
+                        disabled={busyUserId === u.id}
+                        onChange={(e) => updateGuider(u.id, e.target.value)}
+                        className="max-w-[58%] rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800 focus:border-[#16A34A] focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="">Unassigned</option>
+                        {u.guiderId && !guiders.some((g) => g.id === u.guiderId) && (
+                          <option value={u.guiderId}>
+                            {u.guiderName || 'Inactive Guider'} (Inactive)
+                          </option>
+                        )}
+                        {guiders.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(u)}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                    >
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </button>
+                    {u.id === currentUser?.id ? (
+                      <span className="flex-1 text-center text-xs font-semibold text-slate-400">
+                        Current Account
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyUserId === u.id}
+                        onClick={() => toggleActive(u)}
+                        className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                          u.isActive
+                            ? 'border-slate-200 bg-white text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-600'
+                            : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-[#16A34A] hover:text-white'
+                        }`}
+                      >
+                        {u.isActive ? (
+                          <>
+                            <UserX className="h-3.5 w-3.5" /> Deactivate
+                          </>
+                        ) : (
+                          <>
+                            <UserCheck className="h-3.5 w-3.5" /> Activate
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200/80 bg-[#F6F8F6] text-[10px] font-bold uppercase tracking-[0.12em] text-slate-500">
                 <tr>
@@ -652,10 +787,10 @@ export default function UserManagement({ onUsersChanged }) {
 
         {/* Edit / Password Reset Modal */}
         {editingUser && (
-          <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
+          <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-900/40 p-3 backdrop-blur-sm sm:p-4">
             <form
               onSubmit={handleSaveEdit}
-              className="w-full max-w-md space-y-3.5 rounded-3xl border border-slate-200 bg-white p-5 shadow-2xl shadow-slate-900/15"
+              className="max-h-[92dvh] w-full max-w-md space-y-3.5 overflow-y-auto rounded-3xl border border-slate-200 bg-white p-4 shadow-2xl shadow-slate-900/15 sm:p-5"
             >
               <div className="flex items-center justify-between border-b border-slate-200/80 pb-3">
                 <div>
@@ -680,7 +815,7 @@ export default function UserManagement({ onUsersChanged }) {
                   className="mt-1 w-full rounded-xl border border-slate-200 bg-[#F6F8F6] px-3 py-2 text-xs text-slate-900 focus:border-[#16A34A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">Phone</label>
                   <input

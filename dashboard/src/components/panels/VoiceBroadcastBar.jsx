@@ -24,6 +24,8 @@ export default function VoiceBroadcastBar({
   userRole,
   agentCount,
   hasSidebar = true,
+  hideBroadcastDock = false,
+  topPosition = false,
   walkieAutoPlay,
   onToggleAutoPlay,
   activeSpeaker,
@@ -177,9 +179,12 @@ export default function VoiceBroadcastBar({
 
   return (
     <div
-      className={`pointer-events-none fixed bottom-4 left-4 z-[950] flex max-w-[calc(100vw-2rem)] sm:max-w-sm flex-col gap-2 ${
-        hasSidebar ? 'md:left-[336px]' : ''
-      }`}
+      className={`pointer-events-none fixed z-[950] flex max-w-[calc(100vw-1.5rem)] flex-col gap-2 sm:max-w-sm ${
+        topPosition
+          ? 'left-3 top-28 sm:left-4 sm:top-16'
+          : 'bottom-3 left-3 sm:bottom-4 sm:left-4'
+      } ${hasSidebar ? 'md:left-[336px]' : ''}`}
+      style={topPosition ? undefined : { paddingBottom: 'env(safe-area-inset-bottom)' }}
     >
       {/* Live "Agent is talking..." Indicator */}
       {activeSpeaker && (
@@ -268,6 +273,7 @@ export default function VoiceBroadcastBar({
       )}
 
       {/* Walkie-Talkie Broadcast Dock */}
+      {!hideBroadcastDock && (
       <div className="pointer-events-auto flex items-center gap-1.5 rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-xl shadow-slate-900/10 backdrop-blur-md">
         {recording ? (
           <>
@@ -345,6 +351,7 @@ export default function VoiceBroadcastBar({
           </>
         )}
       </div>
+      )}
     </div>
   );
 }

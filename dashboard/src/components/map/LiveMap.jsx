@@ -155,6 +155,27 @@ function FlyToController({ focusTarget, fitBoundsTarget }) {
   return null;
 }
 
+function MapResizeObserver() {
+  const map = useMap();
+  useEffect(() => {
+    const container = map.getContainer();
+    if (!container || typeof ResizeObserver === 'undefined') return undefined;
+    let rafId = null;
+    const observer = new ResizeObserver(() => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        map.invalidateSize({ animate: false });
+      });
+    });
+    observer.observe(container);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [map]);
+  return null;
+}
+
 export default function LiveMap({
   agents,
   pins,
@@ -239,6 +260,7 @@ export default function LiveMap({
 
       <MapClickHandler mapMode={mapMode} onMapClick={onMapClick} />
       <FlyToController focusTarget={focusTarget} fitBoundsTarget={fitBoundsTarget} />
+      <MapResizeObserver />
 
       <GeofenceLayer
         geofences={geofences}
@@ -360,14 +382,14 @@ export default function LiveMap({
                     <button
                       type="button"
                       onClick={() => onOpenChat(ag)}
-                      className="flex-1 rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700"
+                      className="flex-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                     >
                       Chat
                     </button>
                     <button
                       type="button"
                       onClick={() => onOpenPlayback(ag)}
-                      className="flex-1 rounded bg-slate-800 px-2 py-1 text-xs font-medium text-white hover:bg-slate-700"
+                      className="flex-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700"
                     >
                       Playback
                     </button>

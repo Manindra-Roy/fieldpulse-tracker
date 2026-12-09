@@ -5,7 +5,6 @@ import {
   Easing,
   Image,
   KeyboardAvoidingView,
-  Linking,
   Modal,
   Platform,
   Pressable,
@@ -476,7 +475,10 @@ export default function LoginScreen() {
                 </View>
 
                 <TextInput
-                  style={styles.phoneInput}
+                  style={[
+                    styles.phoneInput,
+                    phoneDigits.length === 0 && styles.phoneInputPlaceholder,
+                  ]}
                   value={formatPhoneSpaced(phoneDigits)}
                   onChangeText={(txt) => {
                     let digits = String(txt || '').replace(/\D/g, '');
@@ -490,7 +492,7 @@ export default function LoginScreen() {
                   }}
                   onFocus={() => setPhoneFocused(true)}
                   onBlur={() => setPhoneFocused(false)}
-                  placeholder="98765 43210"
+                  placeholder="Enter 10-digit mobile number"
                   placeholderTextColor="#9CA3AF"
                   keyboardType="number-pad"
                   maxLength={16}
@@ -566,15 +568,6 @@ export default function LoginScreen() {
                 <Ionicons name="shield-checkmark-outline" size={13} color="#9CA3AF" />
                 <Text style={styles.footerText}>JGM Industries · Authorized Field Personnel</Text>
               </View>
-              <TouchableOpacity
-                style={styles.architectRow}
-                onPress={() => Linking.openURL('https://manindra.in').catch(() => {})}
-                activeOpacity={0.7}
-              >
-                <Text style={styles.architectText}>
-                  Architected by <Text style={styles.architectLink}>manindra.in</Text>
-                </Text>
-              </TouchableOpacity>
             </FadeSlideView>
           </ScrollView>
         ) : step === 'otp' ? (
@@ -772,7 +765,7 @@ export default function LoginScreen() {
                   }}
                   onFocus={() => setEmailFocused(true)}
                   onBlur={() => setEmailFocused(false)}
-                  placeholder="name@jgmindustries.in"
+                  placeholder="Enter your email"
                   placeholderTextColor="#9CA3AF"
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -792,7 +785,7 @@ export default function LoginScreen() {
                   }}
                   onFocus={() => setPwdFocused(true)}
                   onBlur={() => setPwdFocused(false)}
-                  placeholder="Enter password"
+                  placeholder="Enter your password"
                   placeholderTextColor="#9CA3AF"
                   secureTextEntry={!showPassword}
                 />
@@ -1195,6 +1188,11 @@ const styles = StyleSheet.create({
     letterSpacing: 0.8,
     fontVariant: ['tabular-nums'],
   },
+  phoneInputPlaceholder: {
+    fontSize: 14.5,
+    fontWeight: '500',
+    letterSpacing: 0,
+  },
   digitCountBadge: {
     backgroundColor: '#F3F4F6',
     borderRadius: 8,
@@ -1269,21 +1267,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '500',
     color: '#9CA3AF',
-  },
-  architectRow: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingTop: 4,
-    paddingBottom: 2,
-  },
-  architectText: {
-    fontSize: 11,
-    fontWeight: '500',
-    color: '#9CA3AF',
-  },
-  architectLink: {
-    fontWeight: '700',
-    color: '#4B5563',
   },
 
   // Sub-Pages (OTP & Email)

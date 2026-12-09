@@ -412,9 +412,9 @@ export default function ChatDrawer({
   }
 
   return (
-    <div className="fixed inset-y-0 right-0 z-[1100] flex w-full max-w-sm flex-col border-l border-slate-200 bg-white shadow-2xl shadow-slate-900/15">
-      <div className="flex items-center justify-between border-b border-slate-200/90 bg-white px-4 py-3">
-        <div className="flex items-center gap-2.5">
+    <div className="fixed inset-y-0 right-0 z-[1100] flex w-full flex-col border-l border-slate-200 bg-white shadow-2xl shadow-slate-900/15 sm:max-w-sm">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200/90 bg-white px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-emerald-200 bg-emerald-50 text-[#16A34A]">
             {peerAgent.avatarUrl ? (
               <img
@@ -426,21 +426,21 @@ export default function ChatDrawer({
               <MessageSquare className="h-4 w-4" />
             )}
           </div>
-          <div>
+          <div className="min-w-0">
             <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
-              <span>{peerAgent.name}</span>
+              <span className="truncate">{peerAgent.name}</span>
               {peerAgent.role === 'guider' && (
-                <span className="rounded-md border border-orange-200 bg-orange-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#C2571A]">
+                <span className="shrink-0 rounded-md border border-orange-200 bg-orange-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#C2571A]">
                   Guider
                 </span>
               )}
               {peerAgent.role === 'admin' && (
-                <span className="rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-sky-700">
+                <span className="shrink-0 rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-sky-700">
                   Admin
                 </span>
               )}
             </h3>
-            <p className="text-[11px] font-medium text-slate-500">
+            <p className="truncate text-[11px] font-medium text-slate-500">
               {peerAgent.phone ||
                 peerAgent.employeeCode ||
                 (peerAgent.role === 'admin'
@@ -452,7 +452,7 @@ export default function ChatDrawer({
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={onToggleAutoPlay}
@@ -532,17 +532,20 @@ export default function ChatDrawer({
         </div>
       )}
 
-      <form onSubmit={handleSend} className="border-t border-slate-200/90 bg-white p-3">
+      <form onSubmit={handleSend} className="safe-pb border-t border-slate-200/90 bg-white p-3">
         {recording ? (
           <div className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-1.5">
-            <div className="flex items-center gap-2">
-              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-500" />
-              <span className="font-mono text-xs font-bold text-red-600">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
+              <span className="shrink-0 font-mono text-xs font-bold text-red-600">
                 {formatVoiceDuration(elapsedSec)}
               </span>
-              <span className="text-[11px] font-medium text-slate-600">Recording voice...</span>
+              <span className="truncate text-[11px] font-medium text-slate-600">
+                <span className="hidden min-[380px]:inline">Recording voice...</span>
+                <span className="min-[380px]:hidden">Recording...</span>
+              </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
                 onClick={handleCancelVoice}
@@ -578,7 +581,7 @@ export default function ChatDrawer({
               onChange={(e) => setText(e.target.value)}
               placeholder={sendingVoice ? 'Sending voice note...' : 'Message or tap mic to talk...'}
               disabled={sendingVoice}
-              className="flex-1 rounded-xl border border-slate-200 bg-[#F6F8F6] px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-[#16A34A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/15 disabled:opacity-60"
+              className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-[#F6F8F6] px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-[#16A34A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/15 disabled:opacity-60"
             />
             <button
               type="submit"

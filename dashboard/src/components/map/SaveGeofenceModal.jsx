@@ -53,9 +53,9 @@ export default function SaveGeofenceModal({ geometry, agents, isAdmin = false, o
   }
 
   return (
-    <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/15">
-        <div className="flex items-center justify-between border-b border-slate-200/90 bg-[#FAFBF9] px-5 py-3.5">
+    <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/40 p-3 backdrop-blur-sm sm:p-4">
+      <div className="flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl shadow-slate-900/15">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-200/90 bg-[#FAFBF9] px-4 py-3.5 sm:px-5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 text-[#16A34A]">
               <ShieldAlert className="h-4 w-4" />
@@ -71,7 +71,7 @@ export default function SaveGeofenceModal({ geometry, agents, isAdmin = false, o
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3.5 p-5">
+        <form onSubmit={handleSubmit} className="space-y-3.5 overflow-y-auto p-4 sm:p-5">
           <div>
             <label className="block text-xs font-semibold text-slate-700">Territory Name *</label>
             <input
@@ -103,7 +103,7 @@ export default function SaveGeofenceModal({ geometry, agents, isAdmin = false, o
                   key={c}
                   type="button"
                   onClick={() => setColor(c)}
-                  className={`h-6 w-6 rounded-full border-2 transition ${
+                  className={`h-7 w-7 rounded-full border-2 transition sm:h-6 sm:w-6 ${
                     color === c
                       ? 'scale-110 border-slate-900 ring-2 ring-slate-200'
                       : 'border-white shadow-sm'

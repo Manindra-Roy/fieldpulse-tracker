@@ -738,7 +738,7 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#F6F8F6] text-slate-900">
+    <div className="flex h-dvh-screen flex-col overflow-hidden bg-[#F6F8F6] text-slate-900">
       <TopBar
         user={user}
         activeView={activeView}
@@ -780,284 +780,312 @@ export default function DashboardPage() {
         </div>
       )}
 
-      <AlertsToast
-        alerts={alerts}
-        chatOpen={Boolean(chatPeer)}
-        onDismiss={(id) => setAlerts((prev) => prev.filter((a) => a.id !== id))}
-        onDismissAll={() => setAlerts([])}
-        onLocate={(target) => {
-          setActiveView('map');
-          setFocusTarget({ ...target, ts: Date.now() });
-        }}
-      />
+      <div className="relative flex flex-1 flex-col overflow-hidden">
+        <AlertsToast
+          alerts={alerts}
+          chatOpen={Boolean(chatPeer)}
+          onDismiss={(id) => setAlerts((prev) => prev.filter((a) => a.id !== id))}
+          onDismissAll={() => setAlerts([])}
+          onLocate={(target) => {
+            setActiveView('map');
+            setFocusTarget({ ...target, ts: Date.now() });
+          }}
+        />
 
-      {activeView === 'users' && user.role === 'admin' ? (
-        <div className="flex-1 overflow-hidden">
-          <UserManagement onUsersChanged={() => loadInitialData({ force: true })} />
-        </div>
-      ) : activeView === 'reports' ? (
-        <div className="flex-1 overflow-hidden">
-          <ReportsExport />
-        </div>
-      ) : (
-        <div className="relative flex flex-1 overflow-hidden">
-          {/* Mobile Slide-Over Backdrop */}
-          {mobileRosterOpen && (
-            <div
-              className="fixed inset-0 z-[970] bg-slate-900/30 backdrop-blur-[2px] md:hidden"
-              onClick={() => setMobileRosterOpen(false)}
-            />
-          )}
-
-          {/* Left Sidebar: Live Agent & Guider Cards (slide-over drawer on < md) */}
-          <aside
-            className={`${
-              mobileRosterOpen ? 'fixed inset-y-0 left-0 top-14 z-[980] block' : 'hidden'
-            } w-80 max-w-[85vw] shrink-0 md:static md:block`}
-          >
-            <AgentCards
-              agents={agents}
-              pins={pins}
-              geofences={geofences}
-              guiderNameById={guiderNameById}
-              isAdmin={isAdmin}
-              selectedAgentId={selectedAgentId}
-              selectedGuiderId={selectedGuiderId}
-              unreadByAgent={unreadByAgent}
-              onSelectAgent={(ag) => {
-                handleSelectAgent(ag);
-                setMobileRosterOpen(false);
-              }}
-              onInspectGuiderTeam={(gId) => {
-                handleInspectGuiderTeam(gId);
-                setMobileRosterOpen(false);
-              }}
-              onOpenChat={handleOpenChat}
-              onOpenPlayback={handleOpenPlayback}
-            />
-          </aside>
-
-          {/* Main Map Workspace */}
-          <main className="relative flex-1 overflow-hidden">
-            {/* Floating Map Action Toolbar */}
-            <div className="absolute left-1/2 top-3 z-[900] flex max-w-[calc(100%-6.5rem)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-2xl border border-slate-200/90 bg-white/95 p-1.5 shadow-lg shadow-slate-900/10 backdrop-blur-md">
-              {[
-                { key: 'inspect', label: 'Inspect', icon: MousePointer2 },
-                { key: 'dispatch', label: 'Dispatch Pin', icon: MapPin },
-                { key: 'proximity', label: '3 Nearest', icon: Crosshair },
-                { key: 'geofence', label: 'Territory', icon: Pentagon },
-              ].map((tool) => {
-                const Icon = tool.icon;
-                const active = mapMode === tool.key;
-                return (
-                  <button
-                    key={tool.key}
-                    type="button"
-                    onClick={() => {
-                      setMapMode(tool.key);
-                      if (tool.key !== 'proximity') setProximityTarget(null);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                      active
-                        ? 'bg-[#16A34A] text-white shadow-sm shadow-emerald-600/20'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{tool.label}</span>
-                  </button>
-                );
-              })}
-
-              <div className="mx-0.5 h-5 w-px bg-slate-200" />
-
-              <button
-                type="button"
-                onClick={() => {
-                  setPlaybackOpen((o) => !o);
-                  if (!playbackAgentId) {
-                    const fallbackId = selectedAgentId || visibleAgents[0]?.agentId || agents[0]?.agentId;
-                    if (fallbackId) setPlaybackAgentId(fallbackId);
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                  playbackOpen
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <Route className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Playback</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowAssignmentLinks((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                  showAssignmentLinks
-                    ? 'border-blue-200 bg-blue-50 text-blue-700'
-                    : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-                title="Toggle visual lines connecting active dispatched pins to assigned agents"
-              >
-                <GitBranch className="h-3.5 w-3.5" />
-                <span className="hidden lg:inline">Links</span>
-              </button>
-
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAssignmentsPanelOpen((o) => {
-                      if (!o) setProximityTarget(null);
-                      return !o;
-                    });
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-                    assignmentsPanelOpen || selectedGuiderId
-                      ? 'border-orange-200 bg-orange-50 text-[#C2571A]'
-                      : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                  title="Inspect how Guiders are assigning pins & communicate with Guiders"
-                >
-                  <ClipboardList className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Guiders</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => loadInitialData({ force: true })}
-                title="Refresh Live Snapshot"
-                className="rounded-xl p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {/* Selected Guider Team Scope Banner (Admin) */}
-            {isAdmin && selectedGuiderObj && (
-              <div className="absolute left-1/2 top-16 z-[910] flex -translate-x-1/2 items-center gap-2 rounded-full border border-orange-200 bg-white/95 px-3.5 py-1.5 text-xs text-slate-700 shadow-lg shadow-slate-900/10 backdrop-blur">
-                <span className="h-2 w-2 rounded-full bg-[#C2571A]" />
-                <span className="font-bold text-slate-900">{selectedGuiderObj.name}</span>
-                <span className="text-slate-500">
-                  · {visibleAgents.filter((a) => a.role !== 'guider').length} agents ·{' '}
-                  {visiblePins.filter((p) => p.status === 'assigned' || p.status === 'arrived').length}{' '}
-                  active pins
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleOpenChat(selectedGuiderObj)}
-                  className="inline-flex items-center gap-1 rounded-full bg-[#16A34A] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#15803D]"
-                >
-                  <MessageSquare className="h-3 w-3" />
-                  Chat Guider
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedGuiderId(null)}
-                  className="rounded-full p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
-                  title="Show all teams"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
-            {/* Mode Helper Banner */}
-            {mapMode !== 'inspect' && (
+        {activeView === 'users' && user.role === 'admin' ? (
+          <div className="flex-1 overflow-hidden">
+            <UserManagement onUsersChanged={() => loadInitialData({ force: true })} />
+          </div>
+        ) : activeView === 'reports' ? (
+          <div className="flex-1 overflow-hidden">
+            <ReportsExport />
+          </div>
+        ) : (
+          <div className="relative flex flex-1 overflow-hidden">
+            {/* Mobile Slide-Over Backdrop */}
+            {mobileRosterOpen && (
               <div
-                className={`pointer-events-none absolute left-1/2 z-[900] -translate-x-1/2 rounded-full border border-emerald-200 bg-white/95 px-4 py-1.5 text-xs font-semibold text-emerald-800 shadow-md shadow-slate-900/10 backdrop-blur ${
-                  isAdmin && selectedGuiderObj ? 'top-28' : 'top-16'
-                }`}
-              >
-                {mapMode === 'dispatch' && 'Click anywhere on the map to dispatch a field pin'}
-                {mapMode === 'proximity' &&
-                  'Click any location on the map to find the 3 nearest agents'}
-                {mapMode === 'geofence' &&
-                  'Use the polygon/rectangle tool at top-right to draw a territory geofence'}
-              </div>
+                className="absolute inset-0 z-[970] bg-slate-900/35 backdrop-blur-[2px] md:hidden"
+                onClick={() => setMobileRosterOpen(false)}
+              />
             )}
 
-            <LiveMap
-              agents={visibleAgents}
-              pins={visiblePins}
-              geofences={visibleGeofences}
-              guiderNameById={guiderNameById}
-              isAdmin={isAdmin}
-              currentUserId={user.id}
-              showAssignmentLinks={showAssignmentLinks}
-              mapMode={mapMode}
-              focusTarget={focusTarget}
-              fitBoundsTarget={fitBoundsTarget}
-              proximityTarget={proximityTarget}
-              nearestAgents={nearestAgents}
-              playbackData={playbackOpen ? playbackData : null}
-              playbackIndex={playbackIndex}
-              onMapClick={handleMapClick}
-              onPolygonDrawn={handlePolygonDrawn}
-              onDeleteGeofence={handleDeleteGeofence}
-              onOpenChat={handleOpenChat}
-              onOpenGuiderChat={handleOpenGuiderChatFromMap}
-              onOpenPlayback={handleOpenPlayback}
-              onCancelPin={handleCancelPin}
-            />
-
-            {/* Admin Guider Assignment & Comms Inspector Drawer */}
-            {isAdmin && !playbackOpen && (
-              <GuiderAssignmentsPanel
-                isOpen={assignmentsPanelOpen}
+            {/* Left Sidebar: Live Agent & Guider Cards (slide-over drawer on < md) */}
+            <aside
+              className={`${
+                mobileRosterOpen ? 'absolute inset-y-0 left-0 z-[980] flex shadow-2xl' : 'hidden'
+              } w-80 max-w-[88vw] shrink-0 md:static md:flex md:shadow-none`}
+            >
+              <AgentCards
                 agents={agents}
                 pins={pins}
                 geofences={geofences}
+                guiderNameById={guiderNameById}
+                isAdmin={isAdmin}
+                selectedAgentId={selectedAgentId}
                 selectedGuiderId={selectedGuiderId}
                 unreadByAgent={unreadByAgent}
-                onSelectGuider={handleInspectGuiderTeam}
+                onSelectAgent={(ag) => {
+                  handleSelectAgent(ag);
+                  setMobileRosterOpen(false);
+                }}
+                onInspectGuiderTeam={(gId) => {
+                  handleInspectGuiderTeam(gId);
+                  setMobileRosterOpen(false);
+                }}
                 onOpenChat={handleOpenChat}
-                onFocusPin={(pin) => {
-                  if (Number.isFinite(pin.lat) && Number.isFinite(pin.lng)) {
-                    setFocusTarget({ lat: pin.lat, lng: pin.lng, zoom: 16, ts: Date.now() });
-                  }
-                }}
-                onClose={() => setAssignmentsPanelOpen(false)}
+                onOpenPlayback={handleOpenPlayback}
+                onCloseMobile={() => setMobileRosterOpen(false)}
               />
-            )}
+            </aside>
 
-            {/* Proximity Finder Results Card */}
-            {!playbackOpen && (
-              <ProximityFinderCard
-                targetPoint={proximityTarget}
+            {/* Main Map Workspace */}
+            <main className="relative flex-1 overflow-hidden">
+              {/* Floating Map Action Toolbar */}
+              <div
+                className={`no-scrollbar absolute top-3 z-[900] flex items-center gap-0.5 overflow-x-auto rounded-2xl border border-slate-200/90 bg-white/95 p-1 shadow-lg shadow-slate-900/10 backdrop-blur-md sm:left-1/2 sm:right-auto sm:max-w-[calc(100%-6.5rem)] sm:-translate-x-1/2 sm:gap-1 sm:p-1.5 ${
+                  mapMode === 'geofence' ? 'left-14 right-14' : 'left-14 right-3'
+                }`}
+              >
+                {[
+                  { key: 'inspect', label: 'Inspect', icon: MousePointer2 },
+                  { key: 'dispatch', label: 'Dispatch Pin', icon: MapPin },
+                  { key: 'proximity', label: '3 Nearest', icon: Crosshair },
+                  { key: 'geofence', label: 'Territory', icon: Pentagon },
+                ].map((tool) => {
+                  const Icon = tool.icon;
+                  const active = mapMode === tool.key;
+                  return (
+                    <button
+                      key={tool.key}
+                      type="button"
+                      title={tool.label}
+                      aria-label={tool.label}
+                      onClick={() => {
+                        setMapMode(tool.key);
+                        if (tool.key !== 'proximity') setProximityTarget(null);
+                      }}
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2 py-2 text-xs font-semibold transition sm:px-2.5 sm:py-1.5 lg:px-3 ${
+                        active
+                          ? 'bg-[#16A34A] text-white shadow-sm shadow-emerald-600/20'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span className="hidden lg:inline">{tool.label}</span>
+                    </button>
+                  );
+                })}
+
+                <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" />
+
+                <button
+                  type="button"
+                  title="Route Playback"
+                  aria-label="Route Playback"
+                  onClick={() => {
+                    setPlaybackOpen((o) => !o);
+                    if (!playbackAgentId) {
+                      const fallbackId = selectedAgentId || visibleAgents[0]?.agentId || agents[0]?.agentId;
+                      if (fallbackId) setPlaybackAgentId(fallbackId);
+                    }
+                  }}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2 py-2 text-xs font-semibold transition sm:px-2.5 sm:py-1.5 lg:px-3 ${
+                    playbackOpen
+                      ? 'bg-slate-900 text-white shadow-sm'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Route className="h-3.5 w-3.5" />
+                  <span className="hidden lg:inline">Playback</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowAssignmentLinks((v) => !v)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2 py-2 text-xs font-semibold transition sm:px-2.5 sm:py-1.5 lg:px-3 ${
+                    showAssignmentLinks
+                      ? 'border-blue-200 bg-blue-50 text-blue-700'
+                      : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                  title="Toggle visual lines connecting active dispatched pins to assigned agents"
+                  aria-label="Toggle Assignment Links"
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">Links</span>
+                </button>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssignmentsPanelOpen((o) => {
+                        if (!o) setProximityTarget(null);
+                        return !o;
+                      });
+                    }}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2 py-2 text-xs font-semibold transition sm:px-2.5 sm:py-1.5 lg:px-3 ${
+                      assignmentsPanelOpen || selectedGuiderId
+                        ? 'border-orange-200 bg-orange-50 text-[#C2571A]'
+                        : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                    title="Inspect how Guiders are assigning pins & communicate with Guiders"
+                    aria-label="Guider Assignments"
+                  >
+                    <ClipboardList className="h-3.5 w-3.5" />
+                    <span className="hidden lg:inline">Guiders</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => loadInitialData({ force: true })}
+                  title="Refresh Live Snapshot"
+                  aria-label="Refresh Live Snapshot"
+                  className="shrink-0 rounded-xl p-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 sm:p-1.5"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {/* Stacked Map Status Banners (never overlap on multi-line mobile wrap) */}
+              {((isAdmin && selectedGuiderObj) || mapMode !== 'inspect') && (
+                <div className="pointer-events-none absolute inset-x-3 top-16 z-[910] flex flex-col items-center gap-1.5">
+                  {isAdmin && selectedGuiderObj && (
+                    <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-2xl border border-orange-200 bg-white/95 px-3 py-1.5 text-[11px] text-slate-700 shadow-lg shadow-slate-900/10 backdrop-blur sm:rounded-full sm:px-3.5 sm:text-xs">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-[#C2571A]" />
+                      <span className="max-w-[140px] truncate font-bold text-slate-900 sm:max-w-none">
+                        {selectedGuiderObj.name}
+                      </span>
+                      <span className="text-slate-500">
+                        · {visibleAgents.filter((a) => a.role !== 'guider').length} agents ·{' '}
+                        {visiblePins.filter((p) => p.status === 'assigned' || p.status === 'arrived').length}{' '}
+                        pins
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenChat(selectedGuiderObj)}
+                        className="inline-flex items-center gap-1 rounded-full bg-[#16A34A] px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:bg-[#15803D]"
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                        Chat
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedGuiderId(null)}
+                        className="rounded-full p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                        title="Show all teams"
+                        aria-label="Show all teams"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {mapMode !== 'inspect' && (
+                    <div className="max-w-full rounded-2xl border border-emerald-200 bg-white/95 px-3.5 py-1.5 text-center text-[11px] font-semibold text-emerald-800 shadow-md shadow-slate-900/10 backdrop-blur sm:rounded-full sm:px-4 sm:text-xs">
+                      {mapMode === 'dispatch' && 'Tap anywhere on the map to dispatch a field pin'}
+                      {mapMode === 'proximity' &&
+                        'Tap any location on the map to find the 3 nearest agents'}
+                      {mapMode === 'geofence' &&
+                        'Use the polygon/rectangle tool at top-right to draw a territory geofence'}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <LiveMap
+                agents={visibleAgents}
+                pins={visiblePins}
+                geofences={visibleGeofences}
+                guiderNameById={guiderNameById}
+                isAdmin={isAdmin}
+                currentUserId={user.id}
+                showAssignmentLinks={showAssignmentLinks}
+                mapMode={mapMode}
+                focusTarget={focusTarget}
+                fitBoundsTarget={fitBoundsTarget}
+                proximityTarget={proximityTarget}
                 nearestAgents={nearestAgents}
-                onClear={() => setProximityTarget(null)}
-                onDispatchToAgent={(agentId, coords) =>
-                  setDispatchModal({ open: true, coords, agentId })
-                }
+                playbackData={playbackOpen ? playbackData : null}
+                playbackIndex={playbackIndex}
+                onMapClick={handleMapClick}
+                onPolygonDrawn={handlePolygonDrawn}
+                onDeleteGeofence={handleDeleteGeofence}
+                onOpenChat={handleOpenChat}
+                onOpenGuiderChat={handleOpenGuiderChatFromMap}
+                onOpenPlayback={handleOpenPlayback}
+                onCancelPin={handleCancelPin}
               />
-            )}
 
-            {/* Route Playback Bottom Control Panel */}
-            {playbackOpen && (
-              <RoutePlaybackPanel
-                agents={agents}
-                selectedAgentId={playbackAgentId}
-                date={playbackDate}
-                playbackData={playbackData}
-                loading={playbackLoading}
-                error={playbackError}
-                currentIndex={playbackIndex}
-                onChangeAgent={setPlaybackAgentId}
-                onChangeDate={setPlaybackDate}
-                onChangeIndex={setPlaybackIndex}
-                onClose={() => {
-                  setPlaybackOpen(false);
-                  setPlaybackData(null);
-                  setPlaybackError('');
-                }}
-              />
-            )}
-          </main>
-        </div>
-      )}
+              {/* Admin Guider Assignment & Comms Inspector Drawer */}
+              {isAdmin && !playbackOpen && (
+                <GuiderAssignmentsPanel
+                  isOpen={assignmentsPanelOpen}
+                  agents={agents}
+                  pins={pins}
+                  geofences={geofences}
+                  selectedGuiderId={selectedGuiderId}
+                  unreadByAgent={unreadByAgent}
+                  onSelectGuider={(gId) => {
+                    handleInspectGuiderTeam(gId);
+                    if (window.innerWidth < 640) setAssignmentsPanelOpen(false);
+                  }}
+                  onOpenChat={(g) => {
+                    handleOpenChat(g);
+                    if (window.innerWidth < 640) setAssignmentsPanelOpen(false);
+                  }}
+                  onFocusPin={(pin) => {
+                    if (Number.isFinite(pin.lat) && Number.isFinite(pin.lng)) {
+                      setFocusTarget({ lat: pin.lat, lng: pin.lng, zoom: 16, ts: Date.now() });
+                      if (window.innerWidth < 640) setAssignmentsPanelOpen(false);
+                    }
+                  }}
+                  onClose={() => setAssignmentsPanelOpen(false)}
+                />
+              )}
+
+              {/* Proximity Finder Results Card */}
+              {!playbackOpen && (
+                <ProximityFinderCard
+                  targetPoint={proximityTarget}
+                  nearestAgents={nearestAgents}
+                  voiceHudVisible={
+                    !liveVoiceOpen &&
+                    (liveVoiceState.status === 'connected' ||
+                      liveVoiceState.status === 'connecting')
+                  }
+                  onClear={() => setProximityTarget(null)}
+                  onDispatchToAgent={(agentId, coords) =>
+                    setDispatchModal({ open: true, coords, agentId })
+                  }
+                />
+              )}
+
+              {/* Route Playback Bottom Control Panel */}
+              {playbackOpen && (
+                <RoutePlaybackPanel
+                  agents={agents}
+                  selectedAgentId={playbackAgentId}
+                  date={playbackDate}
+                  playbackData={playbackData}
+                  loading={playbackLoading}
+                  error={playbackError}
+                  currentIndex={playbackIndex}
+                  onChangeAgent={setPlaybackAgentId}
+                  onChangeDate={setPlaybackDate}
+                  onChangeIndex={setPlaybackIndex}
+                  onClose={() => {
+                    setPlaybackOpen(false);
+                    setPlaybackData(null);
+                    setPlaybackError('');
+                  }}
+                />
+              )}
+            </main>
+          </div>
+        )}
+      </div>
 
       {/* Global Walkie-Talkie Team Broadcast & Live Incoming Voice Dock (visible across tabs when active) */}
       {(activeView === 'map' && !playbackOpen) || activeSpeaker || nowPlayingVoice ? (
@@ -1065,6 +1093,8 @@ export default function DashboardPage() {
           userRole={user.role}
           agentCount={agents.length}
           hasSidebar={activeView === 'map'}
+          hideBroadcastDock={playbackOpen || activeView !== 'map'}
+          topPosition={playbackOpen}
           walkieAutoPlay={walkieAutoPlay}
           onToggleAutoPlay={() => setWalkieAutoPlay((v) => !v)}
           activeSpeaker={activeSpeaker}

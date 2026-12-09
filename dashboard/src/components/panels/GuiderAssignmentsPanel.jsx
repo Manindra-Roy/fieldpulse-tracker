@@ -109,7 +109,7 @@ export default function GuiderAssignmentsPanel({
   if (!isOpen) return null;
 
   return (
-    <div className="absolute bottom-4 right-4 top-16 z-[940] flex w-[340px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md">
+    <div className="absolute inset-2.5 z-[990] flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white/95 shadow-2xl shadow-slate-900/12 backdrop-blur-md sm:inset-auto sm:bottom-4 sm:right-4 sm:top-16 sm:z-[940] sm:w-[340px]">
       {/* Header */}
       <div className="flex items-center justify-between border-b border-slate-200/90 bg-[#FAFBF9] px-4 py-3">
         <div className="flex items-center gap-2.5">

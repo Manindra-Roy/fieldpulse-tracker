@@ -347,16 +347,16 @@ app.get('/health', (req, res) => {
 // Public Lightweight Android App Version Check Endpoint (GET /api/app/version) — zero DB calls
 app.get('/api/app/version', apiLimiter, (req, res) => {
   const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
-  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.4').trim();
+  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.5').trim();
   const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
   const latestVersionCode =
-    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 19;
+    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 20;
   const parsedMinCode = Number(process.env.MIN_APP_VERSION_CODE);
   const minVersionCode =
     Number.isFinite(parsedMinCode) && parsedMinCode >= 0 ? Math.floor(parsedMinCode) : 0;
   const releaseNotes = (
     process.env.APP_UPDATE_NOTES ||
-    'Fast 1-step photo check-in, reliable indoor/outdoor GPS lock, Android 14/15 crash fixes, and security hardening.'
+    'Cleaner login screen and improved input placeholders, plus full mobile-responsive web dashboard.'
   ).trim();
 
   res.setHeader('Cache-Control', 'public, max-age=300');
