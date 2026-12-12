@@ -358,16 +358,16 @@ app.get('/health', (req, res) => {
 // Public Lightweight Android App Version Check Endpoint (GET /api/app/version) — zero DB calls
 app.get('/api/app/version', apiLimiter, (req, res) => {
   const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
-  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.6').trim();
+  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.7').trim();
   const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
   const latestVersionCode =
-    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 20;
+    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 22;
   const parsedMinCode = Number(process.env.MIN_APP_VERSION_CODE);
   const minVersionCode =
     Number.isFinite(parsedMinCode) && parsedMinCode >= 0 ? Math.floor(parsedMinCode) : 0;
   const releaseNotes = (
     process.env.APP_UPDATE_NOTES ||
-    'Cleaner login screen and improved input placeholders, plus full mobile-responsive web dashboard.'
+    'The JGM ONE app is now for Field Agents only (Admins and Guiders use the web dashboard), plus updated JGM ONE branding.'
   ).trim();
 
   res.setHeader('Cache-Control', 'public, max-age=300');
