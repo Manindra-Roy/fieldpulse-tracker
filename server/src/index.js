@@ -271,6 +271,17 @@ const uploadLimiter = rateLimit({
   message: { error: 'Too many media upload requests. Please wait a few minutes and try again.' },
 });
 
+// Per-user cap on sending text messages (POST /api/messages only)
+const messageSendLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: getUserOrIpRateLimitKey,
+  skip: (req) => req.method !== 'POST',
+  message: { error: 'You are sending messages too fast. Please slow down.' },
+});
+
 const otpRequestLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 15,
@@ -406,6 +417,7 @@ app.use('/api/auth/otp/verify', otpVerifyLimiter);
 app.use('/api/auth/change-password', changePasswordLimiter);
 app.use('/api/auth/avatar', uploadLimiter);
 app.use('/api/pins/:id/check-in', uploadLimiter);
+app.use('/api/messages', messageSendLimiter);
 app.use('/api/messages/voice', uploadLimiter);
 app.use('/api/messages/voice-broadcast', uploadLimiter);
 app.use('/api/locations/batch', telemetryLimiter);

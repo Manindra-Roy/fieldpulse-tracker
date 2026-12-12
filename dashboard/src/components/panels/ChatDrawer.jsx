@@ -497,6 +497,10 @@ export default function ChatDrawer({
           messages.map((msg) => {
             const isMine = msg.senderId === currentUser.id;
             const isVoice = msg.type === 'voice' && Boolean(msg.audioUrl);
+            const senderLabel = isMine
+              ? `You${currentUser.name ? ` (${currentUser.name})` : ''}`
+              : msg.senderName ||
+                (msg.senderId === peerAgent.agentId ? peerAgent.name : 'Admin');
             return (
               <div key={msg._id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
                 <div
@@ -506,6 +510,13 @@ export default function ChatDrawer({
                       : 'rounded-bl-sm border border-slate-200/90 bg-white text-slate-800'
                   }`}
                 >
+                  <div
+                    className={`mb-0.5 text-[10px] font-bold ${
+                      isMine ? 'text-emerald-100' : 'text-[#16A34A]'
+                    }`}
+                  >
+                    {senderLabel}
+                  </div>
                   {isVoice ? (
                     <VoiceBubblePlayer msg={msg} isMine={isMine} />
                   ) : (

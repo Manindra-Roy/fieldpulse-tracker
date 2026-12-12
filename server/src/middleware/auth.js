@@ -185,4 +185,7 @@ module.exports = {
   authorize,
   invalidateAuthUserCache,
   clearAuthUserCache,
+  getCachedAuthUser,
+  setCachedAuthUser,
+  USER_AUTH_SELECT,
 };

@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
-const { verifyToken } = require('../middleware/auth');
+const {
+  verifyToken,
+  getCachedAuthUser,
+  setCachedAuthUser,
+  USER_AUTH_SELECT,
+} = require('../middleware/auth');
 const User = require('../models/User');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const voiceRooms = require('../services/voiceRooms');
@@ -176,9 +181,13 @@ function attachSocketHandlers(io) {
         return next(new Error('Invalid or expired socket token'));
       }
 
-      const user = await User.findById(payload.sub)
-        .select('name role avatarUrl guiderId tokenVersion isActive')
-        .lean();
+      // Reuse the short-TTL auth cache so reconnect bursts don't each hit MongoDB
+      const userKey = String(payload.sub);
+      let user = getCachedAuthUser(userKey);
+      if (!user || Number(payload.tv ?? 0) > Number(user.tokenVersion || 0)) {
+        user = await User.findById(userKey).select(USER_AUTH_SELECT).lean();
+        if (user && user.isActive) setCachedAuthUser(userKey, user);
+      }
       if (!user || !user.isActive) {
         return next(new Error('Account inactive or not found'));
       }
@@ -494,7 +503,11 @@ function attachSocketHandlers(io) {
           roomId: updated.roomId,
           participant: updated.participant,
         });
-        broadcastVoiceRoomUpdate(io, updated.roomId);
+        // 'speaking' toggles are frequent and already reach room peers via peer_state;
+        // skip the wider roster broadcast for them to save bandwidth.
+        if (patch.muted !== undefined || patch.deafened !== undefined) {
+          broadcastVoiceRoomUpdate(io, updated.roomId);
+        }
       } catch {
         // ignore
       }

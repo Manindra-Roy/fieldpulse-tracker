@@ -28,6 +28,8 @@ export async function connectMobileSocket() {
     transports: ['websocket', 'polling'],
     reconnection: true,
     reconnectionDelay: 2500,
+    reconnectionDelayMax: 30000,
+    randomizationFactor: 0.5,
     reconnectionAttempts: Infinity,
   });
 

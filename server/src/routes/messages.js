@@ -10,6 +10,25 @@ const { sendPushToUser, sendPushToUsers } = require('../services/fcmService');
 
 const router = express.Router();
 
+const MAX_TEXT_LENGTH = 2000;
+
+// Active admin ids rarely change; cache briefly to avoid a query on every chat fetch/read.
+const ADMIN_IDS_TTL_MS = 60 * 1000;
+let adminIdsCache = { ids: null, expiresAt: 0 };
+async function getActiveAdminIds() {
+  if (adminIdsCache.ids && Date.now() < adminIdsCache.expiresAt) return adminIdsCache.ids;
+  const docs = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
+  adminIdsCache = { ids: docs.map((a) => a._id), expiresAt: Date.now() + ADMIN_IDS_TTL_MS };
+  return adminIdsCache.ids;
+}
+
+// Fire-and-forget push so slow FCM calls never delay the API response.
+function pushInBackground(promiseFactory) {
+  Promise.resolve()
+    .then(promiseFactory)
+    .catch((err) => console.warn('[FCM] Background push error:', err?.message || err));
+}
+
 function canCommunicate(sender, recipient) {
   if (!sender || !recipient) return false;
   if (sender.id === recipient._id.toString()) return false;
@@ -103,8 +122,7 @@ router.get('/:peerId', authenticate, async (req, res, next) => {
       (req.user.role === 'guider' && peer.role === 'admin');
     let query = { roomId };
     if (includeAdminBroadcasts) {
-      const adminDocs = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
-      const adminIds = adminDocs.map((a) => a._id);
+      const adminIds = await getActiveAdminIds();
       if (adminIds.length > 0) {
         query = {
           $or: [
@@ -156,8 +174,7 @@ router.patch('/:peerId/read', authenticate, async (req, res, next) => {
       (req.user.role === 'guider' && peer.role === 'admin');
     let query = { roomId, recipientId: req.user._id, readAt: null };
     if (includeAdminBroadcasts) {
-      const adminDocs = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
-      const adminIds = adminDocs.map((a) => a._id);
+      const adminIds = await getActiveAdminIds();
       if (adminIds.length > 0) {
         query = {
           recipientId: req.user._id,
@@ -187,6 +204,13 @@ router.post('/', authenticate, async (req, res, next) => {
 
     if (typeof recipientId !== 'string' || !/^[0-9a-fA-F]{24}$/.test(recipientId)) {
       return res.status(400).json({ error: 'Invalid recipientId' });
+    }
+
+    if (typeof text !== 'string') {
+      return res.status(400).json({ error: 'text must be a string' });
+    }
+    if (text.trim().length > MAX_TEXT_LENGTH) {
+      return res.status(400).json({ error: `Message too long (max ${MAX_TEXT_LENGTH} characters)` });
     }
 
     const recipient = await User.findById(recipientId).select('name role guiderId isActive').lean();
@@ -233,15 +257,17 @@ router.post('/', authenticate, async (req, res, next) => {
 
     // Send push alert when messaging mobile agent or field guider
     if (recipient.role === 'agent' || recipient.role === 'guider') {
-      await sendPushToUser(recipient._id, {
-        title: `Message from ${req.user.name}`,
-        body: created.text.slice(0, 140),
-        data: {
-          type: 'CHAT_MESSAGE',
-          senderId: req.user.id,
-          senderName: req.user.name,
-        },
-      });
+      pushInBackground(() =>
+        sendPushToUser(recipient._id, {
+          title: `Message from ${req.user.name}`,
+          body: created.text.slice(0, 140),
+          data: {
+            type: 'CHAT_MESSAGE',
+            senderId: req.user.id,
+            senderName: req.user.name,
+          },
+        })
+      );
     }
 
     return res.status(201).json({ message: payload });
@@ -340,11 +366,13 @@ router.post('/voice', authenticate, uploadVoice.single('audio'), async (req, res
       if (created.audioUrl && created.audioUrl.startsWith('https://')) {
         fcmData.audioUrl = created.audioUrl;
       }
-      await sendPushToUser(recipient._id, {
-        title: `Voice from ${req.user.name}`,
-        body: `Tap to listen (${parsedDuration}s)`,
-        data: fcmData,
-      });
+      pushInBackground(() =>
+        sendPushToUser(recipient._id, {
+          title: `Voice from ${req.user.name}`,
+          body: `Tap to listen (${parsedDuration}s)`,
+          data: fcmData,
+        })
+      );
     }
 
     return res.status(201).json({ message: payload });
@@ -441,13 +469,15 @@ router.post(
         broadcastFcmData.audioUrl = uploaded.url;
       }
 
-      await sendPushToUsers(
-        agents.map((ag) => ag._id),
-        {
-          title: `Team Voice Broadcast from ${req.user.name}`,
-          body: `Tap to listen (${parsedDuration}s)`,
-          data: broadcastFcmData,
-        }
+      pushInBackground(() =>
+        sendPushToUsers(
+          agents.map((ag) => ag._id),
+          {
+            title: `Team Voice Broadcast from ${req.user.name}`,
+            body: `Tap to listen (${parsedDuration}s)`,
+            data: broadcastFcmData,
+          }
+        )
       );
 
       return res.status(201).json({

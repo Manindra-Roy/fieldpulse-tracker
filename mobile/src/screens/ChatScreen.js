@@ -164,6 +164,19 @@ export default function ChatScreen({ route }) {
     setMessages([]);
   }, [guiderId]);
 
+  // Catch up on anything missed while the socket was down (Socket.io events are not replayed)
+  useEffect(() => {
+    const sock = getMobileSocket();
+    if (!sock) return undefined;
+    const onReconnect = () => {
+      if (isFocusedRef.current) loadMessages();
+    };
+    sock.io.on('reconnect', onReconnect);
+    return () => {
+      sock.io.off('reconnect', onReconnect);
+    };
+  }, [loadMessages]);
+
   useFocusEffect(
     useCallback(() => {
       isFocusedRef.current = true;
@@ -622,6 +635,13 @@ export default function ChatScreen({ route }) {
           return (
             <View style={[styles.bubbleRow, isMine ? styles.rowRight : styles.rowLeft]}>
               <View style={[styles.bubble, isMine ? styles.bubbleMine : styles.bubbleOther]}>
+                <Text style={[styles.senderName, isMine ? styles.timeMine : styles.senderNameOther]}>
+                  {isMine
+                    ? 'You'
+                    : item.senderName ||
+                      (item.senderId === activePeer?.id ? activePeer?.name : null) ||
+                      (item.isBroadcast ? 'Admin' : guiderName)}
+                </Text>
                 {isVoice ? (
                   <View style={styles.voiceBox}>
                     {item.isBroadcast && (
@@ -812,6 +832,8 @@ const styles = StyleSheet.create({
     borderBottomLeftRadius: 5,
   },
   msgText: { fontSize: 14, lineHeight: 20 },
+  senderName: { fontSize: 11, fontWeight: '700', marginBottom: 2 },
+  senderNameOther: { color: COLORS.chrome },
   textMine: { color: COLORS.white },
   textOther: { color: COLORS.ink },
   timeText: { fontSize: 10, marginTop: 4 },

@@ -2,7 +2,18 @@ const mongoose = require('mongoose');
 const User = require('../models/User');
 
 const LOBBY_ROOM_ID = 'hq_lobby';
-const MAX_ROOM_PARTICIPANTS = 25;
+// Full-mesh WebRTC: each peer uploads one audio stream per other peer, so keep this small.
+// Override with VOICE_MAX_PARTICIPANTS (clamped to 2..25).
+const MAX_ROOM_PARTICIPANTS = Math.min(
+  25,
+  Math.max(2, Number(process.env.VOICE_MAX_PARTICIPANTS) || 8)
+);
+
+if (!(process.env.TURN_URLS || process.env.TURN_URL || '').trim()) {
+  console.warn(
+    '[Voice] TURN_URLS is not set: live voice rooms use STUN only and will fail behind symmetric/carrier NAT.'
+  );
+}
 
 // Map<roomId, Map<socketId, Participant>>
 const rooms = new Map();
