@@ -4,6 +4,7 @@ const {
   getCachedAuthUser,
   setCachedAuthUser,
   USER_AUTH_SELECT,
+  getTokenClientError,
 } = require('../middleware/auth');
 const User = require('../models/User');
 const { telemetryEngine } = require('../services/telemetryEngine');
@@ -194,6 +195,11 @@ function attachSocketHandlers(io) {
 
       if (Number(payload.tv ?? 0) !== Number(user.tokenVersion || 0)) {
         return next(new Error('Session revoked. Please sign in again.'));
+      }
+
+      const clientError = getTokenClientError(payload, user.role);
+      if (clientError) {
+        return next(new Error(clientError));
       }
 
       socket.user = {

@@ -142,7 +142,7 @@ export function AuthProvider({ children }) {
         }
 
         // Hydrate cached user immediately so cold start opens without blocking on network RTT
-        const hydratedFromCache = Boolean(cached && cached.role !== 'admin');
+        const hydratedFromCache = Boolean(cached && cached.role === 'agent');
         if (hydratedFromCache && !cancelled && sessionEpochRef.current === bootEpoch) {
           setActiveQueueUserId(cached.id || null);
           setUser(cached);
@@ -152,7 +152,7 @@ export function AuthProvider({ children }) {
         try {
           const data = await apiRequest('/api/auth/me', { timeoutMs: 8000 });
           if (cancelled || sessionEpochRef.current !== bootEpoch) return;
-          if (data.user?.role === 'admin') {
+          if (data.user?.role !== 'agent') {
             await stopBackgroundTracking({ drainAll: false }).catch(() => {});
             setActiveQueueUserId(null);
             await saveToken(null);
@@ -172,7 +172,7 @@ export function AuthProvider({ children }) {
             await saveToken(null);
             await saveCachedUser(null);
             setUser(null);
-          } else if (!hydratedFromCache && cached && cached.role !== 'admin') {
+          } else if (!hydratedFromCache && cached && cached.role === 'agent') {
             setActiveQueueUserId(cached.id || null);
             setUser(cached);
           }
@@ -350,9 +350,9 @@ export function AuthProvider({ children }) {
   }, [userId, logout, socketVersion]);
 
   async function establishSession(data) {
-    if (data.user?.role === 'admin') {
+    if (data.user?.role !== 'agent') {
       throw new Error(
-        'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.'
+        'The JGM ONE Android app is for Field Agents only. Admins and Guiders sign in on the web dashboard at https://track.jgmindustries.in.'
       );
     }
     sessionEpochRef.current += 1;

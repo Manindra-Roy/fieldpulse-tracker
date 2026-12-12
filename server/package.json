@@ -1,5 +1,5 @@
 {
-  "name": "jgm-fieldforce-server",
+  "name": "jgm-one-server",
   "version": "1.0.0",
   "private": true,
   "description": "Backend API, Socket.io telemetry server, and static dashboard host for JGM ONE",

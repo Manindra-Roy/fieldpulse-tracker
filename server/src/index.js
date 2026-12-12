@@ -350,7 +350,7 @@ app.get('/health', (req, res) => {
   const dbReady = mongoose.connection.readyState === 1;
   return res.status(dbReady ? 200 : 503).json({
     status: dbReady ? 'ok' : 'degraded',
-    service: 'jgm-fieldforce-tracker',
+    service: 'jgm-one-tracker',
     timestamp: new Date().toISOString(),
   });
 });
@@ -358,7 +358,7 @@ app.get('/health', (req, res) => {
 // Public Lightweight Android App Version Check Endpoint (GET /api/app/version) — zero DB calls
 app.get('/api/app/version', apiLimiter, (req, res) => {
   const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
-  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.5').trim();
+  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.6').trim();
   const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
   const latestVersionCode =
     Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 20;
@@ -429,7 +429,7 @@ app.get('/api/health/details', authenticate, authorize('admin'), (req, res) => {
   const mem = process.memoryUsage();
   return res.status(dbReady ? 200 : 503).json({
     status: dbReady ? 'ok' : 'degraded',
-    service: 'jgm-fieldforce-tracker',
+    service: 'jgm-one-tracker',
     domain: process.env.PUBLIC_URL || 'https://track.jgmindustries.in',
     istDate: getISTDateString(),
     uptimeSeconds: Math.round(process.uptime()),

@@ -59,9 +59,9 @@ export function AuthProvider({ children }) {
       body: { email, password, client: 'web' },
     });
 
-    if (data.user.role === 'agent') {
+    if (!['admin', 'guider'].includes(data.user?.role)) {
       throw new Error(
-        'Field Agents use the Android Mobile App. Download the APK via /download.'
+        'Field Agent accounts can only sign in on the JGM ONE Android app. Download it at https://track.jgmindustries.in/download.'
       );
     }
 
@@ -83,9 +83,9 @@ export function AuthProvider({ children }) {
       body: { identifier, otp, client: 'web' },
     });
 
-    if (data.user.role === 'agent') {
+    if (!['admin', 'guider'].includes(data.user?.role)) {
       throw new Error(
-        'Field Agents use the Android Mobile App. Download the APK via /download.'
+        'Field Agent accounts can only sign in on the JGM ONE Android app. Download it at https://track.jgmindustries.in/download.'
       );
     }
 

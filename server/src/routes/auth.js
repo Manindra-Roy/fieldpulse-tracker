@@ -1,7 +1,15 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const User = require('../models/User');
-const { authenticate, authorize, signToken, invalidateAuthUserCache } = require('../middleware/auth');
+const {
+  authenticate,
+  authorize,
+  signToken,
+  invalidateAuthUserCache,
+  normalizeClient,
+  isRoleAllowedForClient,
+  getClientAccessError,
+} = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { uploadPhoto, verifyImageBuffer } = require('../middleware/upload');
 const { uploadAvatarPhoto, destroyCloudinaryAssetByUrl } = require('../config/cloudinary');
@@ -98,6 +106,12 @@ router.post('/login', async (req, res, next) => {
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       return res.status(400).json({ error: 'Email and password are required' });
     }
+    const appClient = normalizeClient(client);
+    if (!appClient) {
+      return res.status(400).json({
+        error: 'Unsupported client. Please update the JGM ONE app or reload the dashboard.',
+      });
+    }
 
     const user = await User.findOne({ email: email.toLowerCase().trim() })
       .select('+passwordHash')
@@ -112,19 +126,13 @@ router.post('/login', async (req, res, next) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    if (client === 'web' && user.role === 'agent') {
+    if (!isRoleAllowedForClient(user.role, appClient)) {
       return res.status(403).json({
-        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
+        error: getClientAccessError(appClient),
       });
     }
 
-    if (client === 'mobile' && user.role === 'admin') {
-      return res.status(403).json({
-        error: 'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.',
-      });
-    }
-
-    const token = signToken(user);
+    const token = signToken(user, appClient);
     return res.json({
       token,
       user: await formatUserWithGuider(user),
@@ -142,6 +150,12 @@ router.post('/otp/request', async (req, res, next) => {
     if (!target) {
       return res.status(400).json({
         error: 'Enter a valid work email or 10-digit Indian mobile number.',
+      });
+    }
+    const appClient = normalizeClient(client);
+    if (!appClient) {
+      return res.status(400).json({
+        error: 'Unsupported client. Please update the JGM ONE app or reload the dashboard.',
       });
     }
 
@@ -163,15 +177,9 @@ router.post('/otp/request', async (req, res, next) => {
       });
     }
 
-    if (client === 'mobile' && user.role === 'admin') {
+    if (!isRoleAllowedForClient(user.role, appClient)) {
       return res.status(403).json({
-        error: 'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.',
-      });
-    }
-
-    if (client === 'web' && user.role === 'agent') {
-      return res.status(403).json({
-        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
+        error: getClientAccessError(appClient),
       });
     }
 
@@ -205,6 +213,12 @@ router.post('/otp/verify', async (req, res, next) => {
         error: 'Valid work email or 10-digit mobile number is required.',
       });
     }
+    const appClient = normalizeClient(client);
+    if (!appClient) {
+      return res.status(400).json({
+        error: 'Unsupported client. Please update the JGM ONE app or reload the dashboard.',
+      });
+    }
 
     const check = verifyOtpCode(target, otp);
     if (!check.ok) {
@@ -216,19 +230,13 @@ router.post('/otp/verify', async (req, res, next) => {
       return res.status(401).json({ error: 'Account inactive or not found.' });
     }
 
-    if (client === 'mobile' && user.role === 'admin') {
+    if (!isRoleAllowedForClient(user.role, appClient)) {
       return res.status(403).json({
-        error: 'Admin accounts use the Web Operations Console at https://track.jgmindustries.in.',
+        error: getClientAccessError(appClient),
       });
     }
 
-    if (client === 'web' && user.role === 'agent') {
-      return res.status(403).json({
-        error: 'Field Agents use the Android Mobile App. Download the APK via /download.',
-      });
-    }
-
-    const token = signToken(user);
+    const token = signToken(user, appClient);
     return res.json({
       token,
       user: await formatUserWithGuider(user),
@@ -508,7 +516,7 @@ router.post('/change-password', authenticate, async (req, res, next) => {
 
     // Disconnect existing sessions and issue a fresh token for the current client
     await disconnectUserSockets(req.app.get('io'), user._id, 'Password changed');
-    const freshToken = signToken(user);
+    const freshToken = signToken(user, req.user.client);
 
     return res.json({
       success: true,

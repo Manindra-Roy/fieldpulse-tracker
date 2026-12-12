@@ -11,6 +11,35 @@ const AUTH_CACHE_TTL_MS = parseNonNegativeInt(process.env.AUTH_CACHE_TTL_MS, 600
 const MAX_AUTH_CACHE_SIZE = 1000;
 const USER_AUTH_SELECT = 'name email phone employeeCode avatarUrl role guiderId tokenVersion isActive';
 
+const CLIENT_ALLOWED_ROLES = { web: ['admin', 'guider'], mobile: ['agent'] };
+const CLIENT_ACCESS_ERRORS = {
+  web: 'Field Agent accounts can only sign in on the JGM ONE Android app. Download it at https://track.jgmindustries.in/download.',
+  mobile: 'The JGM ONE Android app is for Field Agents only. Admins and Guiders sign in on the web dashboard at https://track.jgmindustries.in.',
+};
+
+function normalizeClient(client) {
+  return client === 'web' || client === 'mobile' ? client : null;
+}
+
+function isRoleAllowedForClient(role, client) {
+  const c = normalizeClient(client);
+  return Boolean(c && CLIENT_ALLOWED_ROLES[c].includes(role));
+}
+
+function getClientAccessError(client) {
+  return CLIENT_ACCESS_ERRORS[normalizeClient(client)] || 'Unsupported client.';
+}
+
+// Returns an error string when the token's client may not be used by this role, else null.
+function getTokenClientError(payload, role) {
+  const cl = normalizeClient(payload && payload.cl);
+  if (cl) return isRoleAllowedForClient(role, cl) ? null : getClientAccessError(cl);
+  // Legacy tokens (issued before the `cl` claim): admin was already web-only and agent mobile-only.
+  // A guider could be on either, so make guiders sign in again.
+  if (role === 'guider') return 'Session expired. Please sign in again.';
+  return null;
+}
+
 // Bounded short-TTL auth user cache: Map<userId, { user, expiresAt }>
 const authUserCache = new Map();
 
@@ -86,15 +115,17 @@ function extractId(ref) {
   return ref.toString();
 }
 
-function signToken(user) {
+function signToken(user, client) {
   const secret = getJwtSecret();
   const expiresIn = process.env.JWT_EXPIRES_IN || '7d';
+  const normalizedClient = normalizeClient(client);
   return jwt.sign(
     {
       sub: extractId(user._id),
       role: user.role,
       guiderId: extractId(user.guiderId),
       tv: Number(user.tokenVersion || 0),
+      ...(normalizedClient ? { cl: normalizedClient } : {}),
     },
     secret,
     { expiresIn, algorithm: 'HS256' }
@@ -145,6 +176,11 @@ async function authenticate(req, res, next) {
       return res.status(401).json({ error: 'Session revoked. Please sign in again.' });
     }
 
+    const clientError = getTokenClientError(payload, user.role);
+    if (clientError) {
+      return res.status(401).json({ error: clientError, code: 'CLIENT_NOT_ALLOWED' });
+    }
+
     req.user = {
       id: user._id.toString(),
       _id: user._id,
@@ -156,6 +192,9 @@ async function authenticate(req, res, next) {
       role: user.role,
       guiderId: user.guiderId ? user.guiderId.toString() : null,
       tokenVersion: expectedVersion,
+      client:
+        normalizeClient(payload.cl) ||
+        (user.role === 'agent' ? 'mobile' : user.role === 'admin' ? 'web' : null),
     };
 
     return next();
@@ -188,4 +227,8 @@ module.exports = {
   getCachedAuthUser,
   setCachedAuthUser,
   USER_AUTH_SELECT,
+  normalizeClient,
+  isRoleAllowedForClient,
+  getClientAccessError,
+  getTokenClientError,
 };

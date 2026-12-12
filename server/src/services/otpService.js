@@ -124,7 +124,7 @@ function checkAndRecordPhoneQuota(phone10, now) {
 function renderSmsContent(otp) {
   const template =
     (process.env.BREVO_SMS_TEMPLATE || '').trim() ||
-    'Your JGM FieldForce login OTP is {{otp}}. Valid for 5 minutes. Do not share with anyone.';
+    'Your JGM ONE login OTP is {{otp}}. Valid for 5 minutes. Do not share with anyone.';
   return template.replace(/\{\{\s*otp\s*\}\}|\{#var#\}/gi, otp);
 }
 
@@ -228,7 +228,7 @@ async function sendViaFast2Sms(phone10, otp) {
       ? { route: 'otp', variables_values: otp, numbers: phone10 }
       : {
           route: 'q',
-          message: `Your JGM FieldForce login OTP is ${otp}. Valid for 5 minutes. Do not share with anyone.`,
+          message: `Your JGM ONE login OTP is ${otp}. Valid for 5 minutes. Do not share with anyone.`,
           language: 'english',
           numbers: phone10,
         };
@@ -285,7 +285,7 @@ async function sendViaTwilio(phone10, otp) {
   const params = new URLSearchParams({
     To: `+91${phone10}`,
     From: from,
-    Body: `Your JGM FieldForce login OTP is ${otp}. Valid for 5 minutes.`,
+    Body: `Your JGM ONE login OTP is ${otp}. Valid for 5 minutes.`,
   });
   const auth = Buffer.from(`${sid}:${token}`).toString('base64');
   const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {

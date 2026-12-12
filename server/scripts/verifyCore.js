@@ -12,6 +12,8 @@ const {
   authenticate,
   invalidateAuthUserCache,
   clearAuthUserCache,
+  isRoleAllowedForClient,
+  getTokenClientError,
 } = require('../src/middleware/auth');
 const { buildReportBuffer, rowsToCsv } = require('../src/services/exportService');
 const User = require('../src/models/User');
@@ -753,7 +755,96 @@ async function runTests() {
   telemetryEngine.cancelPunchOut(nonRamId.toString());
   console.log('[PASS] 25. Dedicated punchingOutAgents lock works even without RAM entry');
 
-  console.log('=== ALL 25 CORE, SECURITY, COST & RELIABILITY VERIFICATION TESTS PASSED ===');
+  // 26. Web/mobile client role lock (agents app-only, admins & guiders web-only)
+  assert.strictEqual(isRoleAllowedForClient('admin', 'web'), true);
+  assert.strictEqual(isRoleAllowedForClient('guider', 'web'), true);
+  assert.strictEqual(isRoleAllowedForClient('agent', 'web'), false);
+  assert.strictEqual(isRoleAllowedForClient('agent', 'mobile'), true);
+  assert.strictEqual(isRoleAllowedForClient('admin', 'mobile'), false);
+  assert.strictEqual(isRoleAllowedForClient('guider', 'mobile'), false);
+  assert.strictEqual(isRoleAllowedForClient('agent', undefined), false);
+  assert.strictEqual(isRoleAllowedForClient('guider', 'ios'), false);
+
+  const clientTestId = new mongoose.Types.ObjectId();
+  const webGuiderToken = signToken(
+    { _id: clientTestId, role: 'guider', guiderId: null, tokenVersion: 0 },
+    'web'
+  );
+  assert.strictEqual(verifyToken(webGuiderToken).cl, 'web');
+  const legacyToken = signToken({
+    _id: clientTestId,
+    role: 'guider',
+    guiderId: null,
+    tokenVersion: 0,
+  });
+  assert.strictEqual(verifyToken(legacyToken).cl, undefined);
+
+  assert(getTokenClientError({ cl: 'mobile' }, 'guider'));
+  assert(getTokenClientError({ cl: 'mobile' }, 'admin'));
+  assert(getTokenClientError({ cl: 'web' }, 'agent'));
+  assert(getTokenClientError({}, 'guider'));
+  assert.strictEqual(getTokenClientError({ cl: 'web' }, 'guider'), null);
+  assert.strictEqual(getTokenClientError({ cl: 'web' }, 'admin'), null);
+  assert.strictEqual(getTokenClientError({ cl: 'mobile' }, 'agent'), null);
+  assert.strictEqual(getTokenClientError({}, 'agent'), null);
+  assert.strictEqual(getTokenClientError({}, 'admin'), null);
+
+  clearAuthUserCache();
+  const origFindById26 = User.findById;
+  const guiderDbRecord = {
+    _id: clientTestId,
+    name: 'Web Guider',
+    email: 'guider@jgm.in',
+    phone: '9810000088',
+    employeeCode: 'JGM-G8',
+    role: 'guider',
+    guiderId: null,
+    tokenVersion: 1,
+    isActive: true,
+  };
+  User.findById = () => ({
+    select() {
+      return {
+        async lean() {
+          return { ...guiderDbRecord };
+        },
+      };
+    },
+  });
+  try {
+    const runAuth26 = (tok) =>
+      new Promise((resolve) => {
+        const req = { headers: { authorization: `Bearer ${tok}` } };
+        const res = {
+          statusCode: 200,
+          status(c) {
+            this.statusCode = c;
+            return this;
+          },
+          json(body) {
+            resolve({ ok: false, status: this.statusCode, body });
+          },
+        };
+        authenticate(req, res, (err) => resolve({ ok: !err, req, err }));
+      });
+
+    const mobileGuiderToken = signToken(guiderDbRecord, 'mobile');
+    const blockedAuth = await runAuth26(mobileGuiderToken);
+    assert.strictEqual(blockedAuth.ok, false);
+    assert.strictEqual(blockedAuth.status, 401);
+    assert.strictEqual(blockedAuth.body.code, 'CLIENT_NOT_ALLOWED');
+
+    const validWebGuiderToken = signToken(guiderDbRecord, 'web');
+    const allowedAuth = await runAuth26(validWebGuiderToken);
+    assert.strictEqual(allowedAuth.ok, true);
+    assert.strictEqual(allowedAuth.req.user.client, 'web');
+  } finally {
+    User.findById = origFindById26;
+    clearAuthUserCache();
+  }
+  console.log('[PASS] 26. Web/mobile client role lock (agents app-only, admins & guiders web-only)');
+
+  console.log('=== ALL 26 CORE, SECURITY, COST & RELIABILITY VERIFICATION TESTS PASSED ===');
 }
 
 runTests().catch((err) => {
