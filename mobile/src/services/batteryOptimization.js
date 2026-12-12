@@ -14,8 +14,8 @@ export function getOemBatteryProfile() {
     model: Device.modelName || '',
     isAggressiveOem,
     guidance: isAggressiveOem
-      ? `Your ${Device.brand || 'Android'} device aggressively kills background GPS services. Set JGM FieldForce battery mode to "Unrestricted" / "No Restrictions" and enable Autostart.`
-      : 'Disable Android Battery Optimization for JGM FieldForce to ensure uninterrupted background shift GPS.',
+      ? `Your ${Device.brand || 'Android'} device aggressively kills background GPS services. Set JGM ONE battery mode to "Unrestricted" / "No Restrictions" and enable Autostart.`
+      : 'Disable Android Battery Optimization for JGM ONE to ensure uninterrupted background shift GPS.',
   };
 }
 

@@ -75,7 +75,7 @@ export default function PinCard({ pin, onOpenCheckIn }) {
         <View style={styles.actions}>
           <ScalePressable style={styles.navBtn} onPress={openGoogleMaps} scaleTo={0.97}>
             <Ionicons name="navigate-outline" size={15} color={COLORS.ink} />
-            <Text style={styles.navBtnText}>Navigate</Text>
+            <Text style={styles.navBtnText}>Google Map</Text>
           </ScalePressable>
           <ScalePressable
             style={styles.checkBtn}

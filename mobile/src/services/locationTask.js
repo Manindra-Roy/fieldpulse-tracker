@@ -233,7 +233,7 @@ export async function startBackgroundTracking({ skipPermissionPrompt = false } =
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     foregroundService: {
-      notificationTitle: 'JGM FieldForce Shift Active',
+      notificationTitle: 'JGM ONE Shift Active',
       notificationBody: 'Live GPS telemetry is running for your field marketing shift.',
       notificationColor: '#16A34A',
     },

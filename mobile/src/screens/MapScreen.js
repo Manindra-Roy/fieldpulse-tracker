@@ -16,6 +16,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
+import { getTodayIST } from '../utils/formatters';
 import { startReliableForegroundWatch } from '../services/locationFix';
 import { buildGoogleMapsNavUrl, haversineMeters } from '../utils/geo';
 import { COLORS, RADIUS, SHADOW } from '../theme/tokens';
@@ -333,11 +334,13 @@ export default function MapScreen({ navigation }) {
 
   const loadMapData = useCallback(async () => {
     try {
+      const today = getTodayIST();
       const [pinsRes, fencesRes] = await Promise.all([
-        apiRequest('/api/pins?mine=true'),
+        apiRequest(`/api/pins?mine=true&date=${today}`),
         apiRequest('/api/geofences?mine=true').catch(() => ({ geofences: [] })),
       ]);
-      setPins(pinsRes.pins || []);
+      // Map shows only today's pins (IST) so older dispatches never clutter it
+      setPins((pinsRes.pins || []).filter((p) => !p.date || p.date === today));
       setGeofences(fencesRes.geofences || []);
     } catch (err) {
       console.warn('[Map] Failed to load map data:', err.message);
@@ -356,6 +359,7 @@ export default function MapScreen({ navigation }) {
   useEffect(() => {
     return subscribePinEvents((evt) => {
       if (!evt?.pin) return;
+      if (evt.pin.date && evt.pin.date !== getTodayIST()) return;
       setPins((prev) => {
         const idx = prev.findIndex((p) => p._id === evt.pin._id);
         if (idx === -1) return [evt.pin, ...prev];
@@ -485,7 +489,7 @@ export default function MapScreen({ navigation }) {
         ref={webViewRef}
         originWhitelist={['https://*', 'about:blank']}
         source={{ html: LEAFLET_HTML, baseUrl: 'https://track.jgmindustries.in' }}
-        applicationNameForUserAgent="JGMFieldForce/1.0"
+        applicationNameForUserAgent="JGMONE/1.0"
         onShouldStartLoadWithRequest={(req) => {
           const url = String(req?.url || '');
           return url === 'about:blank' || url.startsWith('https://track.jgmindustries.in');
@@ -742,7 +746,7 @@ export default function MapScreen({ navigation }) {
               activeOpacity={0.85}
             >
               <Ionicons name="navigate-outline" size={15} color={COLORS.ink} />
-              <Text style={styles.googleNavBtnText}>Navigate</Text>
+              <Text style={styles.googleNavBtnText}>Google Map</Text>
             </TouchableOpacity>
 
             {(selectedPin.status === 'assigned' || selectedPin.status === 'arrived') && (

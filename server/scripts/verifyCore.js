@@ -27,7 +27,7 @@ const { canSignalPeer } = require('../src/sockets/socketHandler');
 const Message = require('../src/models/Message');
 
 async function runTests() {
-  console.log('=== Running JGM FieldForce Core Verification Suite ===');
+  console.log('=== Running JGM ONE Core Verification Suite ===');
 
   // 1. IST Timezone Lock (19:00 UTC = 00:30 next day IST)
   const utcEvening = new Date('2026-12-04T19:00:00.000Z');

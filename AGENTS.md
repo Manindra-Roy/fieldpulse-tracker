@@ -1,4 +1,4 @@
-# Project Rules: JGM Industries FieldForce Tracker (https://track.jgmindustries.in)
+# Project Rules: JGM ONE (https://track.jgmindustries.in)
 
 ## Architecture & Single-Service Deployment
 - **Production Domain:** `https://track.jgmindustries.in` (deployed as an isolated service on Railway; serves `/dashboard/dist` at `/`, REST/Socket.io at `/api` and `/socket.io`, health check at `/health`, and signed Android APK at `/download`).

@@ -94,11 +94,26 @@ export default function ChatScreen({ route }) {
   const talkingPeerRef = useRef(null);
   commModeRef.current = commMode;
 
-  const defaultContact = isGuider ? user?.adminContact : user?.guider;
-  const activePeer = isGuider && selectedPeer ? selectedPeer : defaultContact;
+  // Agents can chat with their Guider and with an Admin (admin DMs live in a separate thread)
+  const agentPeers = [];
+  if (!isGuider) {
+    if (user?.guider?.id) agentPeers.push({ ...user.guider, role: 'guider' });
+    if (user?.adminContact?.id) agentPeers.push({ ...user.adminContact, role: 'admin' });
+  }
+  const defaultContact = isGuider ? user?.adminContact : user?.guider || user?.adminContact;
+  const agentSelected = !isGuider
+    ? agentPeers.find((p) => p.id === selectedPeer?.id) || null
+    : null;
+  const activePeer = isGuider && selectedPeer ? selectedPeer : agentSelected || defaultContact;
   const guiderId = activePeer?.id || (!isGuider ? user?.guiderId : null);
   const guiderName = activePeer?.name || (isGuider ? 'Operations Admin' : 'Your Guider');
-  const activePeerRole = activePeer?.role || (isGuider ? 'admin' : 'guider');
+  const activePeerRole =
+    activePeer?.role ||
+    (activePeer?.id && activePeer.id === user?.adminContact?.id
+      ? 'admin'
+      : isGuider
+      ? 'admin'
+      : 'guider');
   activePeerIdRef.current = guiderId;
 
   // For Guiders on mobile, load Admin contact + assigned team agents so they can chat with anyone on their line
@@ -558,14 +573,14 @@ export default function ChatScreen({ route }) {
         </TouchableOpacity>
       </View>
 
-      {isGuider && guiderPeers.length > 1 && (
+      {(isGuider ? guiderPeers : agentPeers).length > 1 && (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.peerBar}
           contentContainerStyle={styles.peerBarContent}
         >
-          {guiderPeers.map((peer) => {
+          {(isGuider ? guiderPeers : agentPeers).map((peer) => {
             const active = peer.id === guiderId;
             return (
               <TouchableOpacity

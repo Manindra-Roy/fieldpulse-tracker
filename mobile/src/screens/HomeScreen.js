@@ -609,7 +609,7 @@ export default function HomeScreen({ navigation }) {
                 />
               </View>
               <View>
-                <Text style={styles.brandTitle}>JGM FieldForce</Text>
+                <Text style={styles.brandTitle}>JGM ONE</Text>
                 <Text style={styles.brandDate}>{getTodayIST()}</Text>
               </View>
             </View>
@@ -822,7 +822,7 @@ export default function HomeScreen({ navigation }) {
                   scaleTo={0.97}
                 >
                   <Ionicons name="navigate-outline" size={16} color="#111827" />
-                  <Text style={styles.nextSecondaryText}>Navigate</Text>
+                  <Text style={styles.nextSecondaryText}>Google Map</Text>
                 </ScalePressable>
 
                 <ScalePressable

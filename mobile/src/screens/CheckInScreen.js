@@ -154,7 +154,7 @@ export default function CheckInScreen({ route, navigation }) {
   function showPermissionSettingsAlert() {
     Alert.alert(
       'Camera Permission Required',
-      'Allow Camera access for JGM FieldForce in Android Settings to capture live check-in photos.',
+      'Allow Camera access for JGM ONE in Android Settings to capture live check-in photos.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Open Settings', onPress: () => Linking.openSettings() },

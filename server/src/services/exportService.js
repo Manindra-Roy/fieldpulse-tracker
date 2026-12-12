@@ -171,7 +171,7 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
     return {
       buffer: Buffer.from(csvString, 'utf8'),
       contentType: 'text/csv; charset=utf-8',
-      filename: `JGM_FieldForce_${fromDate}_to_${toDate}.csv`,
+      filename: `JGM_ONE_${fromDate}_to_${toDate}.csv`,
     };
   }
 
@@ -189,7 +189,7 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
   return {
     buffer: xlsxBuffer,
     contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    filename: `JGM_FieldForce_${fromDate}_to_${toDate}.xlsx`,
+    filename: `JGM_ONE_${fromDate}_to_${toDate}.xlsx`,
   };
 }
 

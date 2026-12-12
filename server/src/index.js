@@ -492,7 +492,7 @@ if (fs.existsSync(DASHBOARD_DIST_DIR)) {
 } else {
   app.get('/', (req, res) => {
     return res.json({
-      service: 'JGM Industries FieldForce Tracker API',
+      service: 'JGM ONE API',
       status: 'running',
       note: 'Dashboard build not found at /dashboard/dist. Run npm run build from repository root.',
       health: '/health',
@@ -582,7 +582,7 @@ async function start() {
 
     server.listen(PORT, () => {
       console.log(
-        `[Server] JGM FieldForce Tracker listening on port ${PORT} (IST Date: ${getISTDateString()})`
+        `[Server] JGM ONE listening on port ${PORT} (IST Date: ${getISTDateString()})`
       );
       if (fs.existsSync(DASHBOARD_DIST_DIR)) {
         console.log(`[Server] Serving dashboard static assets from ${DASHBOARD_DIST_DIR}`);

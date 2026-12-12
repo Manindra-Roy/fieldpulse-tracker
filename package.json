@@ -2,7 +2,7 @@
   "name": "jgm-fieldforce-tracker",
   "version": "1.0.0",
   "private": true,
-  "description": "JGM Industries FieldForce Tracker monorepo (https://track.jgmindustries.in)",
+  "description": "JGM ONE monorepo (https://track.jgmindustries.in)",
   "scripts": {
     "install:all": "npm --prefix server install && npm --prefix dashboard install",
     "build": "npm --prefix dashboard install --include=dev && npm --prefix dashboard run build && node -e \"require('fs').rmSync('dashboard/node_modules',{recursive:true,force:true})\" && npm --prefix server install --omit=dev",

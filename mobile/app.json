@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "JGM FieldForce",
+    "name": "JGM ONE",
     "slug": "jgm-fieldforce-agent",
     "version": "1.9.5",
     "orientation": "portrait",
@@ -39,7 +39,7 @@
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "JGM FieldForce tracks your live field route during active shifts.",
+          "locationAlwaysAndWhenInUsePermission": "JGM ONE tracks your live field route during active shifts.",
           "isAndroidBackgroundLocationEnabled": true,
           "isAndroidForegroundServiceEnabled": true
         }
@@ -47,7 +47,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow JGM FieldForce to take live camera photos for geo-verified dealer check-ins."
+          "cameraPermission": "Allow JGM ONE to take live camera photos for geo-verified dealer check-ins."
         }
       ],
       [

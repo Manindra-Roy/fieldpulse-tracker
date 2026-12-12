@@ -427,7 +427,7 @@ export default function ProfileScreen({ navigation }) {
     const message =
       queued > 0
         ? `You have ${queued} unsynced GPS point${queued === 1 ? '' : 's'}. We will attempt to upload them before signing out (any remaining points stay queued for your account). Continue?`
-        : 'Sign out of JGM FieldForce on this device?';
+        : 'Sign out of JGM ONE on this device?';
     Alert.alert('Sign Out', message, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Sign Out', style: 'destructive', onPress: () => logout() },
@@ -679,11 +679,11 @@ export default function ProfileScreen({ navigation }) {
       {/* Sign Out */}
       <TouchableOpacity style={styles.signOutBtn} onPress={confirmSignOut} activeOpacity={0.75}>
         <Ionicons name="log-out-outline" size={18} color={COLORS.danger} />
-        <Text style={styles.signOutText}>Sign Out of JGM FieldForce</Text>
+        <Text style={styles.signOutText}>Sign Out of JGM ONE</Text>
       </TouchableOpacity>
 
       <Text style={styles.footerText}>
-        JGM Industries FieldForce · v{appVersion}
+        JGM ONE · v{appVersion}
       </Text>
       <TouchableOpacity
         style={styles.architectBtn}

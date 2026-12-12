@@ -91,7 +91,7 @@ function MiniVoiceBars() {
 
 /**
  * Creative bright interactive "Live Field Canvas" hero illustration (100% native driver).
- * Visually tells JGM FieldForce's story — live GPS telemetry, geo check-ins & team voice —
+ * Visually tells JGM ONE's story — live GPS telemetry, geo check-ins & team voice —
  * floating softly over a crisp sunlit botanical-sage map grid.
  */
 function CreativeFieldHero({ topInset, onLogoPress }) {

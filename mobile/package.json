@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "main": "node_modules/expo/AppEntry.js",
-  "description": "Android Field Agent App for JGM Industries FieldForce Tracker (Expo Development Build)",
+  "description": "Android Field Agent App for JGM ONE (Expo Development Build)",
   "scripts": {
     "start": "expo start --dev-client",
     "android": "expo run:android",

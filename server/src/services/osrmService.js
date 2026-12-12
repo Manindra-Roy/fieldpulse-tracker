@@ -94,7 +94,7 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
       method: 'GET',
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'JGM-FieldForce-Tracker/1.0 (https://track.jgmindustries.in)',
+        'User-Agent': 'JGM-ONE/1.0 (https://track.jgmindustries.in)',
       },
       signal: AbortSignal.timeout(timeoutMs),
     });

@@ -2,7 +2,7 @@
   "name": "jgm-fieldforce-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Backend API, Socket.io telemetry server, and static dashboard host for JGM Industries FieldForce Tracker",
+  "description": "Backend API, Socket.io telemetry server, and static dashboard host for JGM ONE",
   "main": "src/index.js",
   "scripts": {
     "start": "node --max-old-space-size=256 src/index.js",

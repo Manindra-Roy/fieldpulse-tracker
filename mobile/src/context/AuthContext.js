@@ -242,7 +242,7 @@ export function AuthProvider({ children }) {
       notifyPin({ type: 'dispatched', pin, ts: Date.now() });
       presentLocalAlert(
         `New Field Pin: ${pin.title}`,
-        pin.address || pin.notes || 'Open JGM FieldForce to navigate and check in.',
+        pin.address || pin.notes || 'Open JGM ONE to navigate and check in.',
         { type: 'PIN_DISPATCHED', pinId: pin._id }
       );
     };

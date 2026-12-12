@@ -63,7 +63,7 @@ export default function TopBar({
             <div className="min-w-0 leading-tight">
               <div className="flex items-center gap-1.5">
                 <span className="truncate text-xs font-extrabold tracking-tight text-slate-900 sm:text-[13.5px]">
-                  <span className="hidden sm:inline">JGM FieldForce</span>
+                  <span className="hidden sm:inline">JGM ONE</span>
                   <span className="hidden min-[360px]:inline sm:hidden">JGM</span>
                 </span>
                 <span className="hidden rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-700 lg:inline">

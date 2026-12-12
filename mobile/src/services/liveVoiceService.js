@@ -33,7 +33,7 @@ async function ensureMicPermission() {
   if (Platform.OS === 'android') {
     const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO, {
       title: 'Microphone Permission',
-      message: 'JGM FieldForce needs microphone access for live team voice communication.',
+      message: 'JGM ONE needs microphone access for live team voice communication.',
       buttonPositive: 'Allow',
       buttonNegative: 'Deny',
     });

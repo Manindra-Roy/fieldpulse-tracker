@@ -13,7 +13,7 @@ function AppShell() {
         <BrandMark size={44} />
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
           <span className="h-2 w-2 animate-ping rounded-full bg-[#16A34A]" />
-          Loading JGM FieldForce Dashboard...
+          Loading JGM ONE Dashboard...
         </div>
       </div>
     );

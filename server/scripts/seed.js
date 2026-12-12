@@ -188,7 +188,7 @@ async function seed() {
     { upsert: true, new: true }
   );
 
-  console.log('\n=== JGM FieldForce Seed Complete ===');
+  console.log('\n=== JGM ONE Seed Complete ===');
   console.log(`Default password for all seeded accounts: ${DEFAULT_PASSWORD}`);
   console.log(`Admin  : ${admin.email}`);
   console.log(`Guiders: ${guider1.email}, ${guider2.email}`);

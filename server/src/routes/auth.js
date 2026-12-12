@@ -79,7 +79,9 @@ async function formatUserWithGuider(user) {
         }
       : null;
 
-  const adminContact = user.role === 'guider' ? await getPrimaryAdminContact() : null;
+  // Guiders and agents can both chat directly with an admin
+  const adminContact =
+    user.role === 'guider' || user.role === 'agent' ? await getPrimaryAdminContact() : null;
 
   return {
     ...user.toSafeJSON(),

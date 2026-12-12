@@ -9,7 +9,7 @@ const EASE_OUT_QUINT = Easing.bezier(0.22, 1, 0.36, 1);
  * Clean, Bright Light Launch Animation (Blinkit / PhonePe / Zomato style).
  * Continues Android 12+'s pure white splash with zero color flash:
  *  - Soft spring settle of the official JGM logo right on pure white
- *  - Crisp masked reveal of "JGM FieldForce" + JGM leaf-green "Partner App"
+ *  - Crisp masked reveal of "JGM ONE" + JGM leaf-green "Partner App"
  *  - Smooth 260ms dissolve straight into the app
  */
 export default function AnimatedSplash({ ready, onExitStart, onFinish }) {
@@ -133,7 +133,7 @@ export default function AnimatedSplash({ ready, onExitStart, onFinish }) {
               },
             ]}
           >
-            JGM FieldForce
+            JGM ONE
           </Animated.Text>
         </View>
 

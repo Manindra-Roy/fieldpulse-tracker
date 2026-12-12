@@ -118,7 +118,7 @@ export default function LoginPage() {
               JGM Industries
             </div>
             <div className="text-xs font-semibold text-emerald-700">
-              FieldForce Operations Console
+              JGM ONE Operations Console
             </div>
           </div>
         </div>
@@ -187,7 +187,7 @@ export default function LoginPage() {
             <BrandMark size={38} />
             <div>
               <div className="text-sm font-extrabold text-slate-900">JGM Industries</div>
-              <div className="text-xs font-medium text-emerald-700">FieldForce Operations</div>
+              <div className="text-xs font-medium text-emerald-700">JGM ONE Operations</div>
             </div>
           </div>
 
