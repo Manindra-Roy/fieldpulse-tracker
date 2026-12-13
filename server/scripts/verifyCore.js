@@ -1,4 +1,5 @@
 const assert = require('assert');
+const http = require('http');
 const mongoose = require('mongoose');
 const { getISTDateString, isValidCalendarDateString } = require('../src/utils/istDate');
 const voiceRooms = require('../src/services/voiceRooms');
@@ -15,8 +16,11 @@ const {
   isRoleAllowedForClient,
   getTokenClientError,
 } = require('../src/middleware/auth');
-const { buildReportBuffer, rowsToCsv } = require('../src/services/exportService');
+const { buildReportBuffer, rowsToCsv, safeCellString } = require('../src/services/exportService');
 const User = require('../src/models/User');
+const DailySummary = require('../src/models/DailySummary');
+const LocationLog = require('../src/models/LocationLog');
+const { app, normalizeIpForRateLimit, buildAppVersionPayload } = require('../src/index');
 const { verifyImageBuffer, verifyAudioBuffer } = require('../src/middleware/upload');
 const { cleanupExpiredVoiceClips } = require('../src/config/cloudinary');
 const {
@@ -844,7 +848,335 @@ async function runTests() {
   }
   console.log('[PASS] 26. Web/mobile client role lock (agents app-only, admins & guiders web-only)');
 
-  console.log('=== ALL 26 CORE, SECURITY, COST & RELIABILITY VERIFICATION TESTS PASSED ===');
+  // 27. Punch-out vs hydration race: concurrent hydration cannot resurrect a punched-out agent
+  const raceAgentId = new mongoose.Types.ObjectId();
+  const raceAgent = {
+    _id: raceAgentId,
+    id: raceAgentId.toString(),
+    role: 'agent',
+    name: 'Race Agent',
+    email: 'race@jgm.in',
+    guiderId: null,
+  };
+  telemetryEngine.activeAgents.delete(raceAgentId.toString());
+  const origFindOne27 = DailySummary.findOne;
+  DailySummary.findOne = () => ({
+    lean: async () => {
+      // Simulate punch-out completing while DailySummary.findOne is in flight
+      telemetryEngine.beginPunchOut(raceAgentId.toString());
+      telemetryEngine.unregisterPunchOut(raceAgentId.toString(), todayIST);
+      return {
+        agentId: raceAgentId,
+        date: todayIST,
+        punchIn: { time: new Date(Date.now() - 60000), lat: 28.61, lng: 77.21, accuracy: 10 },
+        punchOut: { time: null },
+        liveDistanceMeters: 100,
+      };
+    },
+  });
+  try {
+    const raceRes = await telemetryEngine.ingestBatch({
+      agent: raceAgent,
+      io: null,
+      points: [{ lat: 28.62, lng: 77.22, accuracy: 10, recordedAt: new Date().toISOString() }],
+    });
+    assert.strictEqual(raceRes.ignoredPostPunchOut, true);
+    assert.strictEqual(telemetryEngine.activeAgents.has(raceAgentId.toString()), false);
+  } finally {
+    DailySummary.findOne = origFindOne27;
+    telemetryEngine.recentPunchOuts.delete(raceAgentId.toString());
+  }
+  console.log('[PASS] 27. Punch-out vs hydration race cannot resurrect punched-out agent');
+
+  // 28. flushBuffers() isolates LocationLog errors from DailySummary & retries partial bulk write failures
+  await telemetryEngine.flushBuffers().catch(() => {});
+  const origLocInsert28 = LocationLog.insertMany;
+  const origSumBulk28 = DailySummary.bulkWrite;
+  let sumBulkCalls = 0;
+  try {
+    telemetryEngine.locationBuffer = [
+      { agentId: new mongoose.Types.ObjectId(), date: todayIST, lat: 28.61, lng: 77.21, recordedAt: new Date() },
+      { agentId: new mongoose.Types.ObjectId(), date: todayIST, lat: 28.62, lng: 77.22, recordedAt: new Date() },
+    ];
+    telemetryEngine.dirtySummaries.set(`sum_${todayIST}`, {
+      agentId: new mongoose.Types.ObjectId(),
+      date: todayIST,
+      liveDistanceMeters: 500,
+      lastValidPoint: { lat: 28.61, lng: 77.21, timestamp: Date.now(), accuracy: 10 },
+      lastRecordedTimestamp: Date.now(),
+      lastBattery: 80,
+      lastSpeedKmh: 12,
+      geofenceBreaches: 0,
+    });
+    LocationLog.insertMany = async () => {
+      const err = new Error('Partial transient bulk write error');
+      err.name = 'MongoBulkWriteError';
+      err.result = { insertedCount: 1 };
+      err.writeErrors = [{ index: 1, code: 11600 }];
+      throw err;
+    };
+    DailySummary.bulkWrite = async (ops) => {
+      sumBulkCalls += ops.length;
+      return { ok: 1 };
+    };
+    const flush28 = await telemetryEngine.flushBuffers();
+    assert.strictEqual(sumBulkCalls, 1, 'DailySummary.bulkWrite must still execute on LocationLog error');
+    assert.strictEqual(flush28.hadError, true);
+    assert.strictEqual(telemetryEngine.locationBuffer.length, 1, 'Only failed index doc must be re-queued');
+    assert.strictEqual(telemetryEngine.dirtySummaries.size, 0, 'Saved summaries must clear');
+  } finally {
+    LocationLog.insertMany = origLocInsert28;
+    DailySummary.bulkWrite = origSumBulk28;
+    telemetryEngine.locationBuffer = [];
+    telemetryEngine.dirtySummaries.clear();
+  }
+  console.log('[PASS] 28. flushBuffers() error isolation & partial MongoBulkWriteError retry');
+
+  // 29. latestAccurateFix resets on noisy tail point & overnight logDoc.date preserves state.date
+  const ovId = new mongoose.Types.ObjectId();
+  const ovAgent = {
+    _id: ovId,
+    id: ovId.toString(),
+    role: 'agent',
+    name: 'Overnight Agent',
+    email: 'ov@jgm.in',
+    guiderId: guiderId.toString(),
+  };
+  telemetryEngine.geofenceCache = [
+    {
+      id: 'fence-ov',
+      name: 'OV Zone',
+      guiderId: guiderId.toString(),
+      scope: 'targeted',
+      assignedAgentIds: [ovId.toString()],
+      color: '#2563eb',
+      geometry: {
+        type: 'Polygon',
+        coordinates: [
+          [
+            [77.2, 28.6],
+            [77.22, 28.6],
+            [77.22, 28.62],
+            [77.2, 28.62],
+            [77.2, 28.6],
+          ],
+        ],
+      },
+    },
+  ];
+  const ovStart = Date.now() - 120000;
+  const { getYesterdayISTDateString } = require('../src/utils/istDate');
+  const yestIST = getYesterdayISTDateString();
+  telemetryEngine.registerPunchIn(ovAgent, {
+    date: yestIST,
+    punchIn: { time: new Date(ovStart), lat: 28.61, lng: 77.21, accuracy: 10 },
+    lastValidPoint: { lat: 28.61, lng: 77.21, timestamp: ovStart, accuracy: 10 },
+    liveDistanceMeters: 0,
+    visitsCompleted: 0,
+  });
+  telemetryEngine.locationBuffer = [];
+  const ovRes = await telemetryEngine.ingestBatch({
+    agent: ovAgent,
+    io: mockIo,
+    points: [
+      { lat: 28.611, lng: 77.21, accuracy: 12, recordedAt: new Date(ovStart + 20000).toISOString() },
+      { lat: 28.63, lng: 77.21, accuracy: 120, recordedAt: new Date(ovStart + 40000).toISOString() },
+    ],
+  });
+  assert.strictEqual(ovRes.breachAlerts.length, 0, 'Noisy 120m tail fix must reset latestAccurateFix to false');
+  assert(telemetryEngine.locationBuffer.length >= 1);
+  assert.strictEqual(
+    telemetryEngine.locationBuffer[0].date,
+    yestIST,
+    'Overnight telemetry logs must store active shift date'
+  );
+  telemetryEngine.unregisterPunchOut(ovId.toString(), yestIST);
+  telemetryEngine.recentPunchOuts.delete(ovId.toString());
+  telemetryEngine.locationBuffer = [];
+  console.log('[PASS] 29. latestAccurateFix tail reset & overnight shift logDoc.date consistency');
+
+  // 30. OSRM stationary early exit & upper-bound U-turn sanity guard
+  const origFetch30 = global.fetch;
+  let osrmFetchCalls30 = 0;
+  global.fetch = async () => {
+    osrmFetchCalls30 += 1;
+    return {
+      ok: true,
+      async json() {
+        return {
+          code: 'Ok',
+          matchings: [{ distance: 12000 }], // implausibly high vs 500m live Haversine
+          tracepoints: [{}, {}],
+        };
+      },
+    };
+  };
+  try {
+    const statRes = await computeRoadSnappedKm(
+      [
+        { lat: 28.61, lng: 77.21, accuracy: 10, recordedAt: new Date(Date.now() - 60000).toISOString() },
+        { lat: 28.61005, lng: 77.21005, accuracy: 10, recordedAt: new Date().toISOString() },
+      ],
+      0
+    );
+    assert.strictEqual(osrmFetchCalls30, 0, 'Stationary shift must exit early without hitting OSRM');
+    assert.strictEqual(statRes.mileageSource, 'haversine_fallback');
+    assert.strictEqual(statRes.roadSnappedKm, 0);
+
+    const highRes = await computeRoadSnappedKm(
+      [
+        { lat: 28.61, lng: 77.21, accuracy: 10, recordedAt: new Date(Date.now() - 300000).toISOString() },
+        { lat: 28.6145, lng: 77.21, accuracy: 10, recordedAt: new Date().toISOString() },
+      ],
+      500
+    );
+    assert.strictEqual(osrmFetchCalls30, 1);
+    assert.strictEqual(highRes.mileageSource, 'haversine_fallback');
+    assert.strictEqual(highRes.roadSnappedKm, 0.5);
+  } finally {
+    global.fetch = origFetch30;
+  }
+  console.log('[PASS] 30. OSRM stationary early exit & upper-bound U-turn fallback guard');
+
+  // 31. Dual-identifier OTP cooldown/single-OTP per userId & maskedEmail suppression on phone query
+  clearOtpStateForTests();
+  const origNodeEnv31 = process.env.NODE_ENV;
+  const origSmsProv31 = process.env.SMS_PROVIDER;
+  const origBrevoKey31 = process.env.BREVO_API_KEY;
+  const origBrevoSender31 = process.env.BREVO_EMAIL_SENDER;
+  const origFetch31 = global.fetch;
+  try {
+    process.env.NODE_ENV = 'production';
+    process.env.SMS_PROVIDER = 'brevo_email';
+    process.env.BREVO_API_KEY = 'xkeysib-test-31';
+    process.env.BREVO_EMAIL_SENDER = 'noreply@jgmindustries.in';
+    global.fetch = async () => ({
+      ok: true,
+      status: 201,
+      text: async () => '{"messageId":"<m31>"}',
+    });
+    const dualUser = { _id: new mongoose.Types.ObjectId(), name: 'Dual', role: 'guider', email: 'dual@jgm.in' };
+    const phoneOtpRes = await createAndSendOtp(dualUser, '9810000099');
+    assert.strictEqual(phoneOtpRes.ok, true);
+    assert.strictEqual(phoneOtpRes.maskedEmail, undefined, 'Phone OTP request must not disclose maskedEmail');
+    const dualBypassRes = await createAndSendOtp(dualUser, 'dual@jgm.in');
+    assert.strictEqual(dualBypassRes.ok, false, 'Switching phone -> email must still enforce cooldown');
+    assert.strictEqual(dualBypassRes.status, 429);
+  } finally {
+    clearOtpStateForTests();
+    process.env.NODE_ENV = origNodeEnv31;
+    process.env.SMS_PROVIDER = origSmsProv31;
+    process.env.BREVO_API_KEY = origBrevoKey31;
+    process.env.BREVO_EMAIL_SENDER = origBrevoSender31;
+    global.fetch = origFetch31;
+  }
+  console.log('[PASS] 31. Dual-identifier OTP cooldown enforcement & maskedEmail phone protection');
+
+  // 32. exportService formula injection protection with leading whitespace/newline
+  assert.strictEqual(safeCellString(' =HYPERLINK("https://evil.test")'), "' =HYPERLINK(\"https://evil.test\")");
+  assert.strictEqual(safeCellString('\n=CMD|calc'), "'\n=CMD|calc");
+  assert.strictEqual(safeCellString('Normal text'), 'Normal text');
+  console.log('[PASS] 32. Export formula injection guard handles leading whitespace & newlines');
+
+  // 33. IPv6 :: /64 rate-limit normalization expands compressed addresses consistently
+  assert.strictEqual(
+    normalizeIpForRateLimit('2001:db8::1'),
+    normalizeIpForRateLimit('2001:0db8:0000:0000::abcd')
+  );
+  assert.strictEqual(normalizeIpForRateLimit('2001:db8::1'), '2001:0db8:0000:0000::/64');
+  console.log('[PASS] 33. IPv6 :: /64 rate-limit normalization');
+
+  // 34. App version payload metadata, defaults, highlights, rollout clamp, and Play Store URL
+  const origAppEnv = {
+    LATEST_APP_VERSION: process.env.LATEST_APP_VERSION,
+    LATEST_APP_VERSION_CODE: process.env.LATEST_APP_VERSION_CODE,
+    MIN_APP_VERSION_CODE: process.env.MIN_APP_VERSION_CODE,
+    APP_UPDATE_PRIORITY: process.env.APP_UPDATE_PRIORITY,
+    APP_UPDATE_HIGHLIGHTS: process.env.APP_UPDATE_HIGHLIGHTS,
+    APP_UPDATE_ROLLOUT_PERCENT: process.env.APP_UPDATE_ROLLOUT_PERCENT,
+    APP_APK_SHA256: process.env.APP_APK_SHA256,
+    APP_APK_SIZE_BYTES: process.env.APP_APK_SIZE_BYTES,
+    PLAY_STORE_URL: process.env.PLAY_STORE_URL,
+  };
+  try {
+    delete process.env.LATEST_APP_VERSION;
+    delete process.env.LATEST_APP_VERSION_CODE;
+    delete process.env.MIN_APP_VERSION_CODE;
+    delete process.env.APP_UPDATE_PRIORITY;
+    delete process.env.APP_UPDATE_HIGHLIGHTS;
+    delete process.env.APP_UPDATE_ROLLOUT_PERCENT;
+    delete process.env.APP_APK_SHA256;
+    delete process.env.APP_APK_SIZE_BYTES;
+    delete process.env.PLAY_STORE_URL;
+
+    const defaultVersion = buildAppVersionPayload();
+    assert.strictEqual(defaultVersion.platform, 'android');
+    assert.strictEqual(defaultVersion.latestVersion, '1.9.8');
+    assert.strictEqual(defaultVersion.latestVersionCode, 23);
+    assert.strictEqual(defaultVersion.rolloutPercent, 100);
+    assert.ok(['optional', 'recommended', 'mandatory'].includes(defaultVersion.priority));
+    assert.ok(Array.isArray(defaultVersion.highlights) && defaultVersion.highlights.length > 0);
+    assert.ok(typeof defaultVersion.playStoreUrl === 'string' && defaultVersion.playStoreUrl.includes('in.jgmindustries.fieldforce'));
+
+    process.env.APP_UPDATE_PRIORITY = 'mandatory';
+    process.env.APP_UPDATE_HIGHLIGHTS = 'Faster GPS sync|Improved security';
+    process.env.APP_UPDATE_ROLLOUT_PERCENT = '150';
+    process.env.APP_APK_SHA256 = 'a'.repeat(64);
+    process.env.APP_APK_SIZE_BYTES = '42000000';
+    const customVersion = buildAppVersionPayload();
+    assert.strictEqual(customVersion.priority, 'mandatory');
+    assert.deepStrictEqual(customVersion.highlights, ['Faster GPS sync', 'Improved security']);
+    assert.strictEqual(customVersion.rolloutPercent, 100);
+    assert.strictEqual(customVersion.apkSha256, 'a'.repeat(64));
+    assert.strictEqual(customVersion.apkSizeBytes, 42000000);
+  } finally {
+    Object.entries(origAppEnv).forEach(([key, val]) => {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    });
+  }
+  console.log('[PASS] 34. App version metadata payload defaults & rollout clamping');
+
+  // 35. Public Play Store compliance routes (/privacy and /account-deletion)
+  const testServer = http.createServer(app);
+  await new Promise((resolve) => testServer.listen(0, '127.0.0.1', resolve));
+  const { port } = testServer.address();
+  const fetchLocal = (routePath) =>
+    new Promise((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: routePath }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+      });
+      req.on('error', reject);
+    });
+  try {
+    const privacyRes = await fetchLocal('/privacy');
+    assert.strictEqual(privacyRes.status, 200);
+    assert.ok(String(privacyRes.headers['content-type'] || '').includes('text/html'));
+    assert.ok(privacyRes.body.toLowerCase().includes('background'));
+    assert.ok(privacyRes.body.includes('60'));
+    assert.ok(!privacyRes.body.toLowerCase().includes('<script'));
+
+    const deletionRes = await fetchLocal('/account-deletion');
+    assert.strictEqual(deletionRes.status, 200);
+    assert.ok(String(deletionRes.headers['content-type'] || '').includes('text/html'));
+    assert.ok(deletionRes.body.toLowerCase().includes('deletion'));
+    assert.ok(!deletionRes.body.toLowerCase().includes('<script'));
+
+    const apiVersionRes = await fetchLocal('/api/app/version');
+    assert.strictEqual(apiVersionRes.status, 200);
+    const parsedVersion = JSON.parse(apiVersionRes.body);
+    assert.strictEqual(parsedVersion.latestVersion, '1.9.8');
+    assert.strictEqual(parsedVersion.latestVersionCode, 23);
+  } finally {
+    await new Promise((resolve) => testServer.close(resolve));
+  }
+  console.log('[PASS] 35. Public Play Store /privacy, /account-deletion & /api/app/version routes');
+
+  console.log('=== ALL 35 CORE, SECURITY, COST & RELIABILITY VERIFICATION TESTS PASSED ===');
 }
 
 runTests().catch((err) => {

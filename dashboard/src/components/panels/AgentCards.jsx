@@ -461,8 +461,8 @@ export default function AgentCards({
                     >
                       <MessageSquare className="h-3 w-3" />
                       {unread > 0 && (
-                        <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-red-500 text-[9px] font-bold text-white ring-1 ring-white">
-                          {unread}
+                        <span className="absolute -right-1 -top-1 flex h-3.5 min-w-[16px] items-center justify-center rounded-full bg-red-500 px-1 text-[9px] font-bold text-white ring-1 ring-white">
+                          {unread > 9 ? '9+' : unread}
                         </span>
                       )}
                     </button>

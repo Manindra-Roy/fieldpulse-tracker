@@ -12,6 +12,12 @@ const geofenceSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+      maxlength: 500,
+    },
+    scope: {
+      type: String,
+      enum: ['org', 'team', 'targeted'],
+      default: undefined,
     },
     guiderId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -54,5 +60,6 @@ const geofenceSchema = new mongoose.Schema(
 );
 
 geofenceSchema.index({ geometry: '2dsphere' });
+geofenceSchema.index({ assignedAgentIds: 1 });
 
 module.exports = mongoose.model('Geofence', geofenceSchema);

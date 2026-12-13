@@ -3,6 +3,7 @@ const {
   verifyToken,
   getCachedAuthUser,
   setCachedAuthUser,
+  invalidateAuthUserCache,
   USER_AUTH_SELECT,
   getTokenClientError,
 } = require('../middleware/auth');
@@ -190,6 +191,7 @@ function attachSocketHandlers(io) {
         if (user && user.isActive) setCachedAuthUser(userKey, user);
       }
       if (!user || !user.isActive) {
+        invalidateAuthUserCache(userKey);
         return next(new Error('Account inactive or not found'));
       }
 
@@ -209,6 +211,7 @@ function attachSocketHandlers(io) {
         avatarUrl: user.avatarUrl || '',
         guiderId: user.guiderId ? user.guiderId.toString() : null,
       };
+      socket.data.tokenExpMs = Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
       return next();
     } catch {
       return next(new Error('Socket authentication temporarily unavailable'));
@@ -255,9 +258,30 @@ function attachSocketHandlers(io) {
       })
       .catch(() => {});
 
-    // Track active push-to-talk target & monotonic voice room join sequence
+    // Track active push-to-talk target, async talk sequence, and voice room join sequence
     let activeTalkTarget = null;
-    let voiceJoinSeq = 0;
+    let talkSeq = 0;
+    socket.data.voiceJoinSeq = 0;
+
+    // Enforce JWT expiry on long-lived WebSocket connections
+    let tokenExpiryTimer = null;
+    if (socket.data.tokenExpMs) {
+      const remainingMs = socket.data.tokenExpMs - Date.now();
+      if (remainingMs <= 0) {
+        socket.emit('auth:expired', { error: 'Session expired. Please sign in again.' });
+        socket.disconnect(true);
+        return;
+      }
+      // Clamp setTimeout delay below 2^31-1 ms (~24.8 days)
+      const clampedDelay = Math.min(remainingMs, 2147483647);
+      tokenExpiryTimer = setTimeout(() => {
+        if (Date.now() >= socket.data.tokenExpMs) {
+          socket.emit('auth:expired', { error: 'Session expired. Please sign in again.' });
+          socket.disconnect(true);
+        }
+      }, clampedDelay);
+      if (tokenExpiryTimer.unref) tokenExpiryTimer.unref();
+    }
 
     const emitTalkState = (target, isTalking) => {
       if (!target) return;
@@ -281,13 +305,11 @@ function attachSocketHandlers(io) {
     };
 
     socket.on('chat:join', async (data) => {
+      // Chat delivery uses personal user_${id} rooms; kept as a validated no-op for legacy clients
       if (!allowEvent('chat:join', 20, 10000)) return;
       try {
         const { peerId } = data && typeof data === 'object' ? data : {};
-        const actor = getActor();
-        if (!(await canSignalPeer(actor, peerId))) return;
-        const roomId = buildChatRoomId(actor.id, peerId);
-        socket.join(`chat_${roomId}`);
+        await canSignalPeer(getActor(), peerId);
       } catch {
         // ignore transient lookup error
       }
@@ -312,6 +334,7 @@ function attachSocketHandlers(io) {
 
     socket.on('voice:talking_start', async (data) => {
       if (!allowEvent('voice:talking', 20, 10000)) return;
+      const myTalkSeq = ++talkSeq;
       try {
         const { peerId, isBroadcast } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
@@ -321,7 +344,7 @@ function attachSocketHandlers(io) {
           activeTalkTarget = { isBroadcast: true };
           emitTalkState(activeTalkTarget, true);
         } else if (await canSignalPeer(actor, peerId)) {
-          if (!socket.connected) return;
+          if (!socket.connected || myTalkSeq !== talkSeq) return;
           const normalizedPeerId = String(peerId).trim().toLowerCase();
           if (activeTalkTarget) emitTalkState(activeTalkTarget, false);
           activeTalkTarget = { peerId: normalizedPeerId, isBroadcast: false };
@@ -334,6 +357,7 @@ function attachSocketHandlers(io) {
 
     socket.on('voice:talking_stop', async (data) => {
       if (!allowEvent('voice:talking', 20, 10000)) return;
+      talkSeq += 1;
       try {
         const { peerId, isBroadcast } = data && typeof data === 'object' ? data : {};
         const actor = getActor();
@@ -380,13 +404,16 @@ function attachSocketHandlers(io) {
         if (typeof ack === 'function') ack({ ok: false, error: 'Too many voice channel requests' });
         return;
       }
-      const myJoinSeq = ++voiceJoinSeq;
+      const myJoinSeq = ++socket.data.voiceJoinSeq;
       try {
         const { roomId, muted = false, deafened = false } = data && typeof data === 'object' ? data : {};
-        const actor = getActor();
+        const actor = { ...getActor() };
         const access = await voiceRooms.canJoinRoom(actor, roomId);
-        // Abort if socket disconnected or superseded by a newer join/leave while awaiting DB room check
-        if (!socket.connected || myJoinSeq !== voiceJoinSeq) {
+        const latestActor = getActor();
+        const actorChanged =
+          latestActor.role !== actor.role || latestActor.guiderId !== actor.guiderId;
+        // Abort if socket disconnected, actor reassigned, or superseded while awaiting DB room check
+        if (!socket.connected || myJoinSeq !== socket.data.voiceJoinSeq || actorChanged) {
           if (typeof ack === 'function') ack({ ok: false, error: 'Join request superseded' });
           return;
         }
@@ -396,7 +423,7 @@ function attachSocketHandlers(io) {
           return;
         }
 
-        const joined = voiceRooms.joinRoom(socket.id, actor, access.roomId, { muted, deafened });
+        const joined = voiceRooms.joinRoom(socket.id, latestActor, access.roomId, { muted, deafened });
         if (!joined.ok) {
           socket.emit('voice_room:error', { error: joined.error });
           if (typeof ack === 'function') ack({ ok: false, error: joined.error });
@@ -409,26 +436,33 @@ function attachSocketHandlers(io) {
           io.to(`vroom_${joined.previous.roomId}`).emit('voice_room:peer_left', {
             roomId: joined.previous.roomId,
             socketId: socket.id,
-            userId: actor.id,
+            userId: latestActor.id,
           });
           broadcastVoiceRoomUpdate(io, joined.previous.roomId);
         }
 
-        // Notify & disconnect any duplicate session of the same user in this voice room
-        for (const evictedId of joined.evictedSocketIds || []) {
-          const evictedSock = io.sockets.sockets.get(evictedId);
+        // Notify & disconnect any duplicate session of the same user across voice rooms
+        const roomsUpdated = new Set();
+        for (const evicted of joined.evictedSessions || []) {
+          const evictedSock = io.sockets.sockets.get(evicted.socketId);
           if (evictedSock) {
-            evictedSock.leave(`vroom_${access.roomId}`);
+            evictedSock.leave(`vroom_${evicted.roomId}`);
             evictedSock.emit('voice_room:evicted', {
-              roomId: access.roomId,
-              reason: 'You joined this voice channel from another device or tab.',
+              roomId: evicted.roomId,
+              reason: 'You joined a voice channel from another device or tab.',
             });
           }
-          io.to(`vroom_${access.roomId}`).emit('voice_room:peer_left', {
-            roomId: access.roomId,
-            socketId: evictedId,
-            userId: actor.id,
+          io.to(`vroom_${evicted.roomId}`).emit('voice_room:peer_left', {
+            roomId: evicted.roomId,
+            socketId: evicted.socketId,
+            userId: latestActor.id,
           });
+          if (evicted.roomId !== access.roomId) {
+            roomsUpdated.add(evicted.roomId);
+          }
+        }
+        for (const rId of roomsUpdated) {
+          broadcastVoiceRoomUpdate(io, rId);
         }
 
         socket.join(`vroom_${access.roomId}`);
@@ -462,7 +496,11 @@ function attachSocketHandlers(io) {
     });
 
     socket.on('voice_room:leave', (ack) => {
-      voiceJoinSeq += 1;
+      if (!allowEvent('voice_room:leave', 20, 10000)) {
+        if (typeof ack === 'function') ack({ ok: false, error: 'Too many requests' });
+        return;
+      }
+      socket.data.voiceJoinSeq += 1;
       try {
         const left = leaveCurrentVoiceRoom();
         socket.emit('voice_room:left', { roomId: left?.roomId || null });
@@ -473,7 +511,7 @@ function attachSocketHandlers(io) {
     });
 
     socket.on('voice_room:signal', (data) => {
-      if (!allowEvent('voice_room:signal', 150, 10000)) return;
+      if (!allowEvent('voice_room:signal', 450, 10000)) return;
       try {
         const { targetSocketId, type, sdp, candidate } = data && typeof data === 'object' ? data : {};
         if (typeof targetSocketId !== 'string' || !targetSocketId || !ALLOWED_SIGNAL_TYPES.has(type)) {
@@ -520,6 +558,7 @@ function attachSocketHandlers(io) {
     });
 
     socket.on('disconnect', (reason) => {
+      if (tokenExpiryTimer) clearTimeout(tokenExpiryTimer);
       const actor = getActor();
       leaveCurrentVoiceRoom();
       markSocketDisconnected(io, actor);

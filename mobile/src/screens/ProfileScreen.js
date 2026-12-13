@@ -24,19 +24,28 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, saveToken } from '../services/api';
+import {
+  apiRequest,
+  pauseUnauthorizedHandler,
+  resumeUnauthorizedHandler,
+  saveToken,
+} from '../services/api';
 import { flushOfflineLocationQueue } from '../services/locationTask';
 import { getQueuedLocationCount } from '../services/offlineQueue';
 import { getOemBatteryProfile } from '../services/batteryOptimization';
 import {
   ALLOW_SERVER_URL_OVERRIDE,
   getApiBaseUrl,
+  IS_PLAYSTORE_BUILD,
+  PRIVACY_POLICY_URL,
   setServerUrlOverride,
   API_BASE_URL,
 } from '../config/env';
-import { connectMobileSocket, disconnectMobileSocket } from '../services/socket';
 import BatteryWarningModal from '../components/BatteryWarningModal';
-import { fetchAppUpdateStatus } from '../components/AppUpdateModal';
+import {
+  fetchAppUpdateStatus,
+  requestManualUpdateModal,
+} from '../services/updateService';
 import { COLORS, RADIUS, SHADOW, getInitials } from '../theme/tokens';
 
 function SettingsRow({ icon, iconBg, iconColor, title, subtitle, right, onPress, isLast }) {
@@ -99,7 +108,7 @@ export default function ProfileScreen({ navigation }) {
   const [savingServer, setSavingServer] = useState(false);
 
   const batteryProfile = getOemBatteryProfile();
-  const appVersion = Constants.expoConfig?.version || '1.0.0';
+  const appVersion = Constants.nativeAppVersion || Constants.expoConfig?.version || '1.0.0';
 
   const loadDiagnostics = useCallback(async () => {
     setOfflineCount(getQueuedLocationCount(user?.id));
@@ -278,6 +287,7 @@ export default function ProfileScreen({ navigation }) {
       return;
     }
     setSavingPwd(true);
+    pauseUnauthorizedHandler(6000);
     try {
       const res = await apiRequest('/api/auth/change-password', {
         method: 'POST',
@@ -287,12 +297,14 @@ export default function ProfileScreen({ navigation }) {
         await saveToken(res.token);
         reconnectSocket();
       }
+      resumeUnauthorizedHandler();
       setPwdOpen(false);
       Alert.alert(
         'Password Changed',
         res?.message || 'Your password has been updated securely.'
       );
     } catch (err) {
+      resumeUnauthorizedHandler();
       Alert.alert('Password Update Failed', err.message || 'Could not change password.');
     } finally {
       setSavingPwd(false);
@@ -325,30 +337,9 @@ export default function ProfileScreen({ navigation }) {
     if (checkingUpdate) return;
     setCheckingUpdate(true);
     try {
-      const status = await fetchAppUpdateStatus();
+      const status = await fetchAppUpdateStatus({ userId: user?.id, ignoreSnooze: true });
       if (status?.updateAvailable) {
-        const notes = status.releaseNotes ? `\n\n${status.releaseNotes}` : '';
-        const rawUrl = typeof status.downloadUrl === 'string' ? status.downloadUrl.trim() : '';
-        const url = /^https:\/\//i.test(rawUrl) ? rawUrl : 'https://track.jgmindustries.in/download';
-        Alert.alert(
-          status.mandatory ? 'Update Required' : 'App Update Available',
-          `A newer version (v${status.latestVersion}) is available. You are on v${appVersion}.${notes}`,
-          [
-            ...(status.mandatory ? [] : [{ text: 'Later', style: 'cancel' }]),
-            {
-              text: 'Download Update',
-              onPress: () => {
-                Linking.openURL(url).catch(() => {
-                  Alert.alert(
-                    'Unable to Open Link',
-                    `Open ${url} in Chrome to download the latest APK.`
-                  );
-                });
-              },
-            },
-          ],
-          { cancelable: !status.mandatory }
-        );
+        requestManualUpdateModal(status);
       } else {
         Alert.alert('Up to Date', `You are running the latest version (v${appVersion}).`);
       }
@@ -536,7 +527,7 @@ export default function ProfileScreen({ navigation }) {
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.guiderActionBtn, styles.guiderChatBtn]}
-                onPress={() => navigation.navigate('Chat')}
+                onPress={() => navigation.navigate('Chat', { tab: 'chat', ts: Date.now() })}
                 activeOpacity={0.75}
               >
                 <Ionicons name="chatbubble-ellipses" size={15} color={COLORS.white} />
@@ -653,13 +644,26 @@ export default function ProfileScreen({ navigation }) {
           iconBg="#ECFDF5"
           iconColor={COLORS.emerald}
           title="Check for Updates"
-          subtitle={checkingUpdate ? 'Checking latest release...' : `Current version v${appVersion}`}
+          subtitle={
+            checkingUpdate
+              ? 'Checking latest release...'
+              : `v${appVersion} · ${IS_PLAYSTORE_BUILD ? 'Play Store' : 'Direct Release'}`
+          }
           onPress={checkingUpdate ? undefined : handleCheckForUpdates}
           right={
             checkingUpdate ? (
               <ActivityIndicator size="small" color={COLORS.emerald} />
             ) : undefined
           }
+        />
+
+        <SettingsRow
+          icon="shield-checkmark-outline"
+          iconBg={COLORS.surfaceMuted}
+          iconColor={COLORS.inkSecondary}
+          title="Privacy Policy & Data Safety"
+          subtitle="Shift GPS disclosure & data retention"
+          onPress={() => Linking.openURL(PRIVACY_POLICY_URL).catch(() => {})}
           isLast={!ALLOW_SERVER_URL_OVERRIDE}
         />
 
@@ -683,7 +687,7 @@ export default function ProfileScreen({ navigation }) {
       </TouchableOpacity>
 
       <Text style={styles.footerText}>
-        JGM ONE · v{appVersion}
+        JGM ONE · v{appVersion} · {IS_PLAYSTORE_BUILD ? 'Play Store' : 'Direct Release'}
       </Text>
       <TouchableOpacity
         style={styles.architectBtn}

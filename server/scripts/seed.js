@@ -12,7 +12,10 @@ const RESET_PASSWORDS = process.argv.includes('--reset-passwords');
 
 function buildUserUpsert(fields, passwordHash) {
   if (RESET_PASSWORDS) {
-    return { $set: { ...fields, isActive: true, passwordHash } };
+    return {
+      $set: { ...fields, isActive: true, passwordHash },
+      $inc: { tokenVersion: 1 },
+    };
   }
   return {
     $set: fields,

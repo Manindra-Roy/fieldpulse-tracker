@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Message = require('../models/Message');
 const User = require('../models/User');
+const DispatchedPin = require('../models/DispatchedPin');
 const { authenticate, authorize } = require('../middleware/auth');
 const { uploadVoice, verifyAudioBuffer } = require('../middleware/upload');
 const { uploadVoiceClip } = require('../config/cloudinary');
@@ -20,6 +21,24 @@ async function getActiveAdminIds() {
   const docs = await User.find({ role: 'admin', isActive: true }).select('_id').lean();
   adminIdsCache = { ids: docs.map((a) => a._id), expiresAt: Date.now() + ADMIN_IDS_TTL_MS };
   return adminIdsCache.ids;
+}
+function invalidateAdminIdsCache() {
+  adminIdsCache = { ids: null, expiresAt: 0 };
+}
+
+async function resolveAccessiblePinId(pinId, sender, recipient) {
+  if (typeof pinId !== 'string' || !/^[0-9a-fA-F]{24}$/.test(pinId)) return null;
+  const pin = await DispatchedPin.findById(pinId).select('_id agentId guiderId').lean();
+  if (!pin) return null;
+  const participantIds = new Set([sender.id, recipient._id.toString()]);
+  if (
+    sender.role === 'admin' ||
+    participantIds.has(pin.agentId.toString()) ||
+    participantIds.has(pin.guiderId.toString())
+  ) {
+    return pin._id;
+  }
+  return null;
 }
 
 // Fire-and-forget push so slow FCM calls never delay the API response.
@@ -83,14 +102,16 @@ router.get('/threads', authenticate, async (req, res, next) => {
 
     const peerIds = threadsRaw.map((t) => t.peerId);
     const peers = await User.find({ _id: { $in: peerIds } })
-      .select('name email role phone employeeCode avatarUrl isActive')
+      .select('name email role phone employeeCode avatarUrl guiderId isActive')
       .lean();
     const peerLookup = new Map(peers.map((p) => [p._id.toString(), p]));
 
-    const threads = threadsRaw.map((t) => ({
-      ...t,
-      peer: peerLookup.get(t.peerId) || null,
-    }));
+    const threads = threadsRaw
+      .map((t) => ({
+        ...t,
+        peer: peerLookup.get(t.peerId) || null,
+      }))
+      .filter((t) => t.peer && canCommunicate(req.user, t.peer));
 
     return res.json({ threads });
   } catch (err) {
@@ -116,21 +137,25 @@ router.get('/:peerId', authenticate, async (req, res, next) => {
     const limit = Math.min(200, Math.max(10, Number(req.query.limit) || 100));
     const roomId = buildChatRoomId(req.user.id, peer._id.toString());
 
-    // Include org-wide Admin voice broadcasts only from active Admins (never leak old guider broadcasts)
-    const includeAdminBroadcasts =
-      (req.user.role === 'agent' && peer.role === 'guider') ||
-      (req.user.role === 'guider' && peer.role === 'admin');
+    // Merge broadcasts only from the active peer being viewed (avoids cross-admin/cross-thread duplication)
     let query = { roomId };
-    if (includeAdminBroadcasts) {
+    if (peer.role === 'admin' && (req.user.role === 'guider' || req.user.role === 'agent')) {
       const adminIds = await getActiveAdminIds();
-      if (adminIds.length > 0) {
+      if (adminIds.some((id) => id.toString() === peer._id.toString())) {
         query = {
           $or: [
             { roomId },
-            { recipientId: req.user._id, isBroadcast: true, senderId: { $in: adminIds } },
+            { recipientId: req.user._id, isBroadcast: true, senderId: peer._id },
           ],
         };
       }
+    } else if (peer.role === 'guider' && req.user.role === 'agent') {
+      query = {
+        $or: [
+          { roomId },
+          { recipientId: req.user._id, isBroadcast: true, senderId: peer._id },
+        ],
+      };
     }
 
     const messages = await Message.find(query)
@@ -169,22 +194,28 @@ router.patch('/:peerId/read', authenticate, async (req, res, next) => {
     }
 
     const roomId = buildChatRoomId(req.user.id, peer._id.toString());
-    const includeAdminBroadcasts =
-      (req.user.role === 'agent' && peer.role === 'guider') ||
-      (req.user.role === 'guider' && peer.role === 'admin');
     let query = { roomId, recipientId: req.user._id, readAt: null };
-    if (includeAdminBroadcasts) {
+    if (peer.role === 'admin' && (req.user.role === 'guider' || req.user.role === 'agent')) {
       const adminIds = await getActiveAdminIds();
-      if (adminIds.length > 0) {
+      if (adminIds.some((id) => id.toString() === peer._id.toString())) {
         query = {
           recipientId: req.user._id,
           readAt: null,
           $or: [
             { roomId },
-            { isBroadcast: true, senderId: { $in: adminIds } },
+            { isBroadcast: true, senderId: peer._id },
           ],
         };
       }
+    } else if (peer.role === 'guider' && req.user.role === 'agent') {
+      query = {
+        recipientId: req.user._id,
+        readAt: null,
+        $or: [
+          { roomId },
+          { isBroadcast: true, senderId: peer._id },
+        ],
+      };
     }
 
     const result = await Message.updateMany(query, { $set: { readAt: new Date() } });
@@ -221,8 +252,7 @@ router.post('/', authenticate, async (req, res, next) => {
       return res.status(403).json({ error: 'Not authorized to message this user' });
     }
 
-    const validPinId =
-      typeof pinId === 'string' && /^[0-9a-fA-F]{24}$/.test(pinId) ? pinId : null;
+    const validPinId = await resolveAccessiblePinId(pinId, req.user, recipient);
     const roomId = buildChatRoomId(req.user.id, recipient._id.toString());
     const created = await Message.create({
       roomId,
@@ -316,8 +346,7 @@ router.post('/voice', authenticate, uploadVoice.single('audio'), async (req, res
       600,
       Math.max(1, Math.round(Number.isFinite(rawDur) && rawDur > 0 ? rawDur : Number.isFinite(uploadedDur) ? uploadedDur : 1))
     );
-    const validPinId =
-      typeof pinId === 'string' && /^[0-9a-fA-F]{24}$/.test(pinId) ? pinId : null;
+    const validPinId = await resolveAccessiblePinId(pinId, req.user, recipient);
     const roomId = buildChatRoomId(req.user.id, recipient._id.toString());
 
     const created = await Message.create({
@@ -498,4 +527,5 @@ router.post(
   }
 );
 
+router.invalidateAdminIdsCache = invalidateAdminIdsCache;
 module.exports = router;

@@ -38,9 +38,31 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
       p.accuracy !== null && p.accuracy !== undefined && p.accuracy !== ''
         ? Number(p.accuracy)
         : NaN;
-    return !Number.isFinite(acc) || acc <= 50;
+    return Number.isFinite(acc) && acc <= 50;
   });
   const candidatePoints = accuratePoints.length >= 2 ? accuratePoints : validPoints;
+
+  // Early exit for stationary shifts so GPS jitter across a divided highway cannot bill a U-turn loop
+  if (Number(liveDistanceMeters) < 20) {
+    let maxDisp = 0;
+    const origin = candidatePoints[0];
+    for (let i = 1; i < candidatePoints.length; i += 1) {
+      const d = haversineMeters(
+        Number(origin.lat),
+        Number(origin.lng),
+        Number(candidatePoints[i].lat),
+        Number(candidatePoints[i].lng)
+      );
+      if (Number.isFinite(d) && d > maxDisp) maxDisp = d;
+    }
+    if (maxDisp < 25) {
+      return {
+        roadSnappedKm: fallbackKm,
+        mileageSource: 'haversine_fallback',
+        pointsUsed: candidatePoints.length,
+      };
+    }
+  }
   // Deduplicate stationary clusters (<15m) before downsampling so OSRM doesn't waste points on parked stops
   const movingPoints = [candidatePoints[0]];
   for (let i = 1; i < candidatePoints.length; i += 1) {
@@ -82,7 +104,9 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
   }
 
   const baseUrl = (process.env.OSRM_BASE_URL || DEFAULT_OSRM_BASE_URL).replace(/\/+$/, '');
-  const timeoutMs = Number(process.env.OSRM_TIMEOUT_MS) || DEFAULT_OSRM_TIMEOUT_MS;
+  const rawTimeout = Number(process.env.OSRM_TIMEOUT_MS);
+  const timeoutMs =
+    Number.isFinite(rawTimeout) && rawTimeout >= 1000 ? rawTimeout : DEFAULT_OSRM_TIMEOUT_MS;
 
   // gaps=ignore prevents OSRM from splitting & dropping legs across >60s gaps on downsampled multi-hour shifts
   const url =
@@ -124,10 +148,16 @@ async function computeRoadSnappedKm(locationPoints, liveDistanceMeters = 0) {
       throw new Error('OSRM returned zero distance');
     }
 
-    // Guard against OSRM splitting/dropping legs to an implausibly low distance vs live Haversine
+    // Guard against OSRM splitting/dropping legs OR mis-snapping across divided carriageways
     if (Number(liveDistanceMeters) > 200 && totalMeters < Number(liveDistanceMeters) * 0.5) {
       throw new Error(
         `OSRM distance (${Math.round(totalMeters)}m) implausibly lower than live Haversine (${Math.round(liveDistanceMeters)}m)`
+      );
+    }
+    const maxPlausibleMeters = Math.max(Number(liveDistanceMeters) * 2.5, Number(liveDistanceMeters) + 1500);
+    if (totalMeters > maxPlausibleMeters) {
+      throw new Error(
+        `OSRM distance (${Math.round(totalMeters)}m) implausibly higher than live Haversine (${Math.round(liveDistanceMeters)}m)`
       );
     }
 

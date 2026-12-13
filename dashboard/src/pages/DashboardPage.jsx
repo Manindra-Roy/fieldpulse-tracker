@@ -144,6 +144,7 @@ export default function DashboardPage() {
   const hasDisconnectedRef = useRef(false);
   const initialLoadInFlightRef = useRef(false);
   const lastInitialLoadTsRef = useRef(0);
+  const alertTimersRef = useRef(new Set());
 
   const loadInitialData = useCallback(async ({ force = false } = {}) => {
     if (initialLoadInFlightRef.current) return;
@@ -197,13 +198,14 @@ export default function DashboardPage() {
       if (todayIST !== lastISTDateRef.current) {
         lastISTDateRef.current = todayIST;
         setPlaybackDate(todayIST);
-        loadInitialData();
+        loadInitialData({ force: true });
         return;
       }
 
       const now = Date.now();
-      setAgents((prev) =>
-        prev.map((ag) => {
+      setAgents((prev) => {
+        let changed = false;
+        const next = prev.map((ag) => {
           if (!ag.punchedIn || !ag.lastSeen) return ag;
           const ageMs = now - new Date(ag.lastSeen).getTime();
           if (!Number.isFinite(ageMs)) return ag;
@@ -211,13 +213,15 @@ export default function DashboardPage() {
           if (ageMs > 15 * 60 * 1000) nextStatus = 'offline';
           else if (ageMs > 5 * 60 * 1000) nextStatus = 'idle';
           if (nextStatus === ag.status) return ag;
+          changed = true;
           return {
             ...ag,
             status: nextStatus,
             speedKmh: nextStatus === 'active' ? ag.speedKmh : 0,
           };
-        })
-      );
+        });
+        return changed ? next : prev;
+      });
     }, 30000);
     return () => clearInterval(timer);
   }, [loadInitialData]);
@@ -232,7 +236,7 @@ export default function DashboardPage() {
       // Only re-fetch full REST state on reconnect after a disconnect (avoids duplicate boot burst)
       if (hasDisconnectedRef.current) {
         hasDisconnectedRef.current = false;
-        loadInitialData();
+        loadInitialData({ force: true });
       }
     };
     const handleDisconnect = () => {
@@ -243,9 +247,12 @@ export default function DashboardPage() {
       const msg = String(err?.message || '').toLowerCase();
       if (
         msg.includes('invalid or expired') ||
+        msg.includes('expired') ||
         msg.includes('inactive') ||
         msg.includes('revoked') ||
-        msg.includes('required')
+        msg.includes('required') ||
+        msg.includes('only sign in') ||
+        msg.includes('web dashboard')
       ) {
         socket.disconnect();
         logout();
@@ -323,32 +330,44 @@ export default function DashboardPage() {
     };
 
     const handlePunchedOut = (payload) => {
-      setAgents((prev) =>
-        prev.map((a) =>
+      setAgents((prev) => {
+        if (payload?.deactivated || (payload?.reassigned && user.role !== 'admin')) {
+          return prev.filter((a) => a.agentId !== payload.agentId);
+        }
+        return prev.map((a) =>
           a.agentId === payload.agentId
             ? {
                 ...a,
-                status: a.role === 'guider' && a.online ? 'online' : 'punched_out',
+                status: payload?.deactivated
+                  ? 'offline'
+                  : a.role === 'guider' && a.online
+                    ? 'online'
+                    : 'punched_out',
                 punchedIn: false,
                 speedKmh: 0,
                 breachedGeofenceIds: [],
-                roadSnappedKm: payload.roadSnappedKm,
-                liveDistanceMeters: payload.liveDistanceMeters,
-                liveDistanceKm: Number(((payload.liveDistanceMeters || 0) / 1000).toFixed(2)),
-                punchOutTime: payload.punchOutTime,
+                roadSnappedKm: payload.roadSnappedKm ?? a.roadSnappedKm,
+                liveDistanceMeters: payload.liveDistanceMeters ?? a.liveDistanceMeters,
+                liveDistanceKm:
+                  payload.liveDistanceMeters !== undefined
+                    ? Number(((payload.liveDistanceMeters || 0) / 1000).toFixed(2))
+                    : a.liveDistanceKm,
+                punchOutTime: payload.punchOutTime ?? a.punchOutTime,
               }
             : a
-        )
-      );
+        );
+      });
     };
 
     const handleAlert = (alertPayload) => {
       const id = `${alertPayload.agentId}-${alertPayload.geofenceId}-${Date.now()}`;
       setAlerts((prev) => [{ ...alertPayload, id }, ...prev].slice(0, 12));
       if (alertPayload.type === 'geofence_recovered') {
-        setTimeout(() => {
+        const timerId = setTimeout(() => {
+          alertTimersRef.current.delete(timerId);
           setAlerts((prev) => prev.filter((a) => a.id !== id));
         }, 8000);
+        alertTimersRef.current.add(timerId);
       }
     };
 
@@ -412,6 +431,8 @@ export default function DashboardPage() {
       if (!clip?.audioUrl || clip.senderId === user.id) return;
       setActiveSpeaker((cur) => (cur?.fromUserId === clip.senderId ? null : cur));
       if (!walkieAutoPlayRef.current) return;
+      const voiceStatus = liveVoiceClientRef.current?.status;
+      if (voiceStatus === 'connected' || voiceStatus === 'connecting') return;
 
       playWalkieChirp('in');
       setNowPlayingVoice({ ...clip, blocked: false });
@@ -489,11 +510,15 @@ export default function DashboardPage() {
       socket.off('voice:clip', handleVoiceClip);
       socket.off('voice_room:presence', handleVoicePresence);
       socket.off('voice_room:room_update', handleVoiceRoomUpdate);
+      for (const t of alertTimersRef.current) {
+        clearTimeout(t);
+      }
+      alertTimersRef.current.clear();
       liveVoiceClientRef.current?.leaveRoom(true);
       liveVoiceClientRef.current?.detachSocket();
       disconnectSocket({ defer: true });
     };
-  }, [user.id, logout]);
+  }, [user.id, user.role, logout, loadInitialData]);
 
   // Load route playback whenever playbackAgentId or playbackDate changes
   useEffect(() => {
@@ -527,12 +552,15 @@ export default function DashboardPage() {
     };
   }, [playbackOpen, playbackAgentId, playbackDate]);
 
-  // Clear ghost guider filter if that guider is deactivated or removed
+  // Clear ghost guider filter or playback target if that member is deactivated or removed
   useEffect(() => {
     if (selectedGuiderId && agents.length > 0 && !agents.some((a) => a.agentId === selectedGuiderId)) {
       setSelectedGuiderId(null);
     }
-  }, [selectedGuiderId, agents]);
+    if (playbackAgentId && agents.length > 0 && !agents.some((a) => a.agentId === playbackAgentId)) {
+      setPlaybackAgentId('');
+    }
+  }, [selectedGuiderId, playbackAgentId, agents]);
 
   const isAdmin = user.role === 'admin';
 
@@ -614,6 +642,7 @@ export default function DashboardPage() {
       if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) pts.push([p.lat, p.lng]);
     }
     if (pts.length > 0) {
+      setFocusTarget(null);
       setFitBoundsTarget({ points: pts, ts: Date.now() });
     }
   }
@@ -649,6 +678,7 @@ export default function DashboardPage() {
   function handleSelectAgent(agent) {
     setSelectedAgentId(agent.agentId);
     if (Number.isFinite(agent.lat) && Number.isFinite(agent.lng)) {
+      setFitBoundsTarget(null);
       setFocusTarget({ lat: agent.lat, lng: agent.lng, zoom: 16, ts: Date.now() });
     }
   }
@@ -732,6 +762,7 @@ export default function DashboardPage() {
   function handleOpenPlayback(agent) {
     setPlaybackAgentId(agent.agentId);
     setPlaybackOpen(true);
+    setMapMode('inspect');
     setActiveView('map');
     setProximityTarget(null);
     setMobileRosterOpen(false);
@@ -760,6 +791,10 @@ export default function DashboardPage() {
         onOpenAdminChat={handleOpenAdminChat}
         onToggleMobileRoster={() => setMobileRosterOpen((v) => !v)}
         onChangeView={(next) => {
+          if (next !== 'map') {
+            setFocusTarget(null);
+            setFitBoundsTarget(null);
+          }
           setActiveView(next);
           setMobileRosterOpen(false);
         }}
@@ -884,9 +919,17 @@ export default function DashboardPage() {
                   title="Route Playback"
                   aria-label="Route Playback"
                   onClick={() => {
-                    setPlaybackOpen((o) => !o);
+                    setPlaybackOpen((o) => {
+                      const nextOpen = !o;
+                      if (nextOpen) setMapMode('inspect');
+                      return nextOpen;
+                    });
                     if (!playbackAgentId) {
-                      const fallbackId = selectedAgentId || visibleAgents[0]?.agentId || agents[0]?.agentId;
+                      const fallbackId =
+                        selectedAgentId ||
+                        visibleAgents.find((a) => !a.role || a.role === 'agent')?.agentId ||
+                        visibleAgents[0]?.agentId ||
+                        agents[0]?.agentId;
                       if (fallbackId) setPlaybackAgentId(fallbackId);
                     }
                   }}
@@ -1126,7 +1169,7 @@ export default function DashboardPage() {
       <DispatchPinModal
         isOpen={dispatchModal.open}
         coords={dispatchModal.coords}
-        agents={agents}
+        agents={visibleAgents}
         preselectedAgentId={dispatchModal.agentId}
         onClose={() => setDispatchModal({ open: false, coords: null, agentId: null })}
         onSubmit={handleDispatchSubmit}
@@ -1134,7 +1177,7 @@ export default function DashboardPage() {
 
       <SaveGeofenceModal
         geometry={drawnGeometry}
-        agents={agents}
+        agents={visibleAgents}
         isAdmin={isAdmin}
         onClose={() => setDrawnGeometry(null)}
         onSave={handleSaveGeofence}

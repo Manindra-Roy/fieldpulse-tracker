@@ -18,7 +18,8 @@ export default function DispatchPinModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const nearest = coords ? findNearestAgents(agents, coords.lat, coords.lng, 3) : [];
+  const selectableAgents = (agents || []).filter((a) => !a.role || a.role === 'agent');
+  const nearest = coords ? findNearestAgents(selectableAgents, coords.lat, coords.lng, 3) : [];
 
   useEffect(() => {
     if (!isOpen) return;
@@ -27,12 +28,12 @@ export default function DispatchPinModal({
     setAddress('');
     setNotes('');
     setPriority('normal');
-    if (preselectedAgentId) {
+    if (preselectedAgentId && selectableAgents.some((a) => a.agentId === preselectedAgentId)) {
       setAgentId(preselectedAgentId);
     } else if (nearest.length > 0) {
       setAgentId(nearest[0].agentId);
-    } else if (agents.length > 0) {
-      setAgentId(agents[0].agentId);
+    } else if (selectableAgents.length > 0) {
+      setAgentId(selectableAgents[0].agentId);
     } else {
       setAgentId('');
     }
@@ -125,11 +126,10 @@ export default function DispatchPinModal({
               className="mt-1 w-full rounded-xl border border-slate-200 bg-[#F6F8F6] px-3 py-2 text-sm text-slate-900 focus:border-[#16A34A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
               required
             >
-              <option value="">Select member...</option>
-              {agents.map((ag) => (
+              <option value="">Select field agent...</option>
+              {selectableAgents.map((ag) => (
                 <option key={ag.agentId} value={ag.agentId}>
-                  {ag.name}
-                  {ag.role === 'guider' ? ' [GUIDER]' : ''} ({(ag.status || 'offline').toUpperCase()})
+                  {ag.name} ({(ag.status || 'offline').toUpperCase()})
                 </option>
               ))}
             </select>

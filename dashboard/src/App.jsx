@@ -5,7 +5,7 @@ import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 
 function AppShell() {
-  const { user, loading } = useAuth();
+  const { user, loading, bootError, retryBoot, logout } = useAuth();
 
   if (loading) {
     return (
@@ -14,6 +14,32 @@ function AppShell() {
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
           <span className="h-2 w-2 animate-ping rounded-full bg-[#16A34A]" />
           Loading JGM ONE Dashboard...
+        </div>
+      </div>
+    );
+  }
+
+  if (!user && bootError) {
+    return (
+      <div className="flex h-dvh-screen flex-col items-center justify-center gap-3 bg-[#F6F8F6] p-6 text-center text-slate-800">
+        <BrandMark size={44} />
+        <h1 className="text-base font-bold text-slate-900">Connection Temporarily Unavailable</h1>
+        <p className="max-w-md text-xs text-slate-500">{bootError}</p>
+        <div className="mt-2 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={retryBoot}
+            className="rounded-xl bg-[#16A34A] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#15803D]"
+          >
+            Retry Connection
+          </button>
+          <button
+            type="button"
+            onClick={logout}
+            className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Sign Out
+          </button>
         </div>
       </div>
     );

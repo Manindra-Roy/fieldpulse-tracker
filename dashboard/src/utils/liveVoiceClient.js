@@ -227,6 +227,15 @@ export class WebLiveVoiceClient {
       this.speaking = false;
       this.audioLevel = 0;
     }
+    if (this.selfSocketId && this.participants.has(this.selfSocketId)) {
+      const selfEntry = this.participants.get(this.selfSocketId);
+      this.participants.set(this.selfSocketId, {
+        ...selfEntry,
+        muted: muteMic,
+        deafened: this.deafened,
+        speaking: this.speaking,
+      });
+    }
     if (this.socket && this.roomId) {
       this.socket.emit('voice_room:state', {
         muted: muteMic,
@@ -400,12 +409,11 @@ export class WebLiveVoiceClient {
       return true;
     }
 
-    if (this.roomId || this.status === 'connecting') {
-      this.leaveRoom(true);
-    }
-
+    const previousRoomId = this.roomId;
     const mySeq = ++this.joinSeq;
-    this.status = 'connecting';
+    if (!previousRoomId) {
+      this.status = 'connecting';
+    }
     this.error = '';
     this.autoplayBlocked = false;
     this.emitSnapshot();
@@ -433,10 +441,33 @@ export class WebLiveVoiceClient {
           (ack) => {
             clearTimeout(timeout);
             if (timedOut || this.destroyed || this.joinSeq !== mySeq) {
-              if (ack?.ok) {
+              if (ack?.ok && !previousRoomId) {
                 socket.emit('voice_room:leave');
               }
               return;
+            }
+            if (ack?.ok) {
+              // Close previous room peer connections before applying new room state synchronously
+              // so same-frame peer_joined / signal packets aren't dropped across microtask boundary.
+              if (previousRoomId && previousRoomId !== ack.roomId) {
+                for (const sid of Array.from(this.peers.keys())) {
+                  this.closePeer(sid);
+                }
+              }
+              this.roomId = ack.roomId;
+              this.roomName = ack.roomName || roomId;
+              this.lastRoomId = ack.roomId;
+              this.selfSocketId = ack.selfSocketId || socket.id;
+              this.connectedAt = Date.now();
+              this.iceServers =
+                Array.isArray(ack.iceServers) && ack.iceServers.length > 0
+                  ? ack.iceServers
+                  : DEFAULT_ICE_SERVERS;
+              this.participants.clear();
+              this.locallyMutedPeers.clear();
+              for (const p of ack.participants || []) {
+                this.participants.set(p.socketId, p);
+              }
             }
             resolve(ack || { ok: false, error: 'No response from voice server' });
           }
@@ -444,33 +475,17 @@ export class WebLiveVoiceClient {
       });
 
       if (this.destroyed || this.joinSeq !== mySeq) {
-        if (res?.ok) {
+        if (res?.ok && !previousRoomId) {
           socket.emit('voice_room:leave');
         }
         return false;
       }
 
       if (!res?.ok) {
-        if (timedOut && socket.connected) {
+        if (timedOut && socket.connected && !previousRoomId) {
           socket.emit('voice_room:leave');
         }
         throw new Error(res?.error || 'Could not join voice channel');
-      }
-
-      this.roomId = res.roomId;
-      this.roomName = res.roomName || roomId;
-      this.lastRoomId = res.roomId;
-      this.selfSocketId = res.selfSocketId || socket.id;
-      this.connectedAt = Date.now();
-      this.iceServers =
-        Array.isArray(res.iceServers) && res.iceServers.length > 0
-          ? res.iceServers
-          : DEFAULT_ICE_SERVERS;
-
-      this.participants.clear();
-      this.locallyMutedPeers.clear();
-      for (const p of res.participants || []) {
-        this.participants.set(p.socketId, p);
       }
 
       this.status = 'connected';
@@ -492,7 +507,11 @@ export class WebLiveVoiceClient {
         return false;
       }
       this.error = err?.message || 'Failed to join live voice channel';
-      this.cleanupLocalAndPeers();
+      if (previousRoomId && this.roomId === previousRoomId) {
+        this.status = 'connected';
+      } else {
+        this.cleanupLocalAndPeers();
+      }
       this.emitSnapshot();
       return false;
     }
@@ -547,27 +566,55 @@ export class WebLiveVoiceClient {
       });
     };
 
-    pc.onconnectionstatechange = () => {
-      entry.connState = pc.connectionState;
-      if (pc.connectionState === 'failed') {
-        const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
-        if (shouldInitiate && !entry.restartingIce) {
-          entry.restartingIce = true;
-          this.createOfferForPeer(remoteSocketId, { iceRestart: true })
-            .catch(() => {})
-            .finally(() => {
-              entry.restartingIce = false;
-            });
+    const triggerIceRestart = () => {
+      const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
+      const attempts = entry.iceRestartAttempts || 0;
+      if (!shouldInitiate || entry.restartingIce || attempts >= 3) return;
+      entry.restartingIce = true;
+      entry.iceRestartAttempts = attempts + 1;
+      const delayMs = 1500 * Math.pow(2, attempts);
+      if (entry.iceRestartTimer) clearTimeout(entry.iceRestartTimer);
+      entry.iceRestartTimer = setTimeout(() => {
+        entry.iceRestartTimer = null;
+        if (this.destroyed || this.peers.get(remoteSocketId) !== entry) {
+          entry.restartingIce = false;
+          return;
         }
+        this.createOfferForPeer(remoteSocketId, { iceRestart: true })
+          .catch(() => {})
+          .finally(() => {
+            entry.restartingIce = false;
+          });
+      }, delayMs);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
+      entry.connState = pc.connectionState;
+      if (pc.connectionState === 'connected') {
+        entry.iceRestartAttempts = 0;
+        if (entry.iceRestartTimer) {
+          clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
+      } else if (pc.connectionState === 'failed') {
+        triggerIceRestart();
       }
       this.emitSnapshot();
     };
 
     pc.oniceconnectionstatechange = () => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         entry.connState = 'connected';
+        entry.iceRestartAttempts = 0;
+        if (entry.iceRestartTimer) {
+          clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
       } else if (pc.iceConnectionState === 'failed') {
         entry.connState = 'failed';
+        triggerIceRestart();
       }
       this.emitSnapshot();
     };

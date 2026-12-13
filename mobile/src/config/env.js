@@ -22,6 +22,15 @@ export const SOCKET_BASE_URL = (
 export const ANDROID_PACKAGE_NAME =
   Constants.expoConfig?.android?.package || 'in.jgmindustries.fieldforce';
 
+export const DISTRIBUTION_CHANNEL =
+  process.env.EXPO_PUBLIC_DISTRIBUTION_CHANNEL === 'playstore' ? 'playstore' : 'direct';
+
+export const IS_PLAYSTORE_BUILD = DISTRIBUTION_CHANNEL === 'playstore';
+
+export const PLAY_STORE_URL = `https://play.google.com/store/apps/details?id=${ANDROID_PACKAGE_NAME}`;
+
+export const PRIVACY_POLICY_URL = `${API_BASE_URL}/privacy`;
+
 let cachedOverrideUrl;
 
 function normalizeUrl(raw) {

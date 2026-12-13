@@ -5,6 +5,7 @@ import {
   Easing,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -23,6 +24,7 @@ import {
   ALLOW_SERVER_URL_OVERRIDE,
   API_BASE_URL,
   getApiBaseUrl,
+  PRIVACY_POLICY_URL,
   setServerUrlOverride,
 } from '../config/env';
 import { FadeSlideView, PulsingDot, ScalePressable, triggerSmoothLayout } from '../components/SmoothUI';
@@ -566,7 +568,15 @@ export default function LoginScreen() {
 
               <View style={styles.footerRow}>
                 <Ionicons name="shield-checkmark-outline" size={13} color="#9CA3AF" />
-                <Text style={styles.footerText}>JGM Industries · Authorized Field Personnel</Text>
+                <Text style={styles.footerText}>JGM Industries · </Text>
+                <TouchableOpacity
+                  onPress={() => Linking.openURL(PRIVACY_POLICY_URL).catch(() => {})}
+                  activeOpacity={0.7}
+                >
+                  <Text style={[styles.footerText, { color: BRAND_GREEN, textDecorationLine: 'underline' }]}>
+                    Privacy Policy
+                  </Text>
+                </TouchableOpacity>
               </View>
             </FadeSlideView>
           </ScrollView>

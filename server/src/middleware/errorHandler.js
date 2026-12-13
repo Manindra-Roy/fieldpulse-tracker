@@ -24,7 +24,8 @@ function errorHandler(err, req, res, next) {
     return res.status(400).json({ error: 'Invalid identifier format' });
   }
 
-  const status = err.statusCode || 500;
+  const rawStatus = Number(err.statusCode || err.status || err.http_code);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
   const isProd = process.env.NODE_ENV === 'production';
   const safeMessage =
     isProd && status >= 500

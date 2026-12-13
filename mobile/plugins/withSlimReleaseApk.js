@@ -7,6 +7,8 @@ const { withAppBuildGradle, withGradleProperties } = require('@expo/config-plugi
  * 2. Enables expo.useLegacyPackaging=true to DEFLATE-compress .so libraries inside the APK.
  */
 module.exports = function withSlimReleaseApk(config) {
+  const isPlayStore = process.env.EXPO_PUBLIC_DISTRIBUTION_CHANNEL === 'playstore';
+
   config = withGradleProperties(config, (modConfig) => {
     const items = modConfig.modResults;
     const setProp = (key, value) => {
@@ -20,14 +22,15 @@ module.exports = function withSlimReleaseApk(config) {
     if (process.env.EXPO_SLIM_APK !== 'false') {
       setProp('reactNativeArchitectures', 'armeabi-v7a,arm64-v8a');
     }
-    setProp('expo.useLegacyPackaging', 'true');
+    // Play Store AAB builds require uncompressed page-aligned .so (useLegacyPackaging=false) for Android 15 16 KB pages
+    setProp('expo.useLegacyPackaging', isPlayStore ? 'false' : 'true');
     return modConfig;
   });
 
   config = withAppBuildGradle(config, (modConfig) => {
     let contents = modConfig.modResults.contents;
-    // Scope ARM-only abiFilters to release builds so debug builds still install on x86_64 emulators
-    if (!contents.includes('abiFilters')) {
+    // Also set ndk.abiFilters on direct APK release builds (Play App Bundle splits ABIs automatically)
+    if (!isPlayStore && process.env.EXPO_SLIM_APK !== 'false' && !contents.includes('abiFilters')) {
       contents = contents.replace(
         /(buildTypes\s*\{[\s\S]*?release\s*\{)/,
         `$1\n            ndk {\n                abiFilters "arm64-v8a", "armeabi-v7a"\n            }`

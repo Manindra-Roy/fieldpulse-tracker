@@ -76,13 +76,18 @@ export async function flushOfflineLocationQueue({ drainAll = false } = {}) {
         }));
 
         try {
-          await apiRequest('/api/locations/batch', {
+          const batchRes = await apiRequest('/api/locations/batch', {
             method: 'POST',
             token,
             body: { points: payloadPoints },
           });
           const deleted = deleteQueuedLocations(batch.map((r) => r.id));
           totalFlushed += batch.length;
+          if (batchRes?.ignoredPostPunchOut || batchRes?.ignoredNotPunchedIn) {
+            // Shift is closed or rolled over on server — stop foreground GPS service cleanly
+            await Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
+            break;
+          }
           if (!deleted) {
             // Stop loop if SQLite delete failed so we don't re-POST the same rows repeatedly
             break;

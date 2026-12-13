@@ -1,7 +1,7 @@
 import { Platform, Linking } from 'react-native';
 import * as Device from 'expo-device';
 import * as IntentLauncher from 'expo-intent-launcher';
-import { ANDROID_PACKAGE_NAME } from '../config/env';
+import { ANDROID_PACKAGE_NAME, IS_PLAYSTORE_BUILD } from '../config/env';
 
 const AGGRESSIVE_OEMS = ['xiaomi', 'redmi', 'poco', 'vivo', 'oppo', 'realme', 'oneplus', 'huawei', 'samsung'];
 
@@ -22,23 +22,28 @@ export function getOemBatteryProfile() {
 export async function openBatteryOptimizationSettings() {
   if (Platform.OS !== 'android') return;
 
+  if (!IS_PLAYSTORE_BUILD) {
+    try {
+      // Request direct exemption dialog for this package on direct APK builds
+      await IntentLauncher.startActivityAsync(
+        IntentLauncher.ActivityAction.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        {
+          data: `package:${ANDROID_PACKAGE_NAME}`,
+        }
+      );
+      return;
+    } catch {
+      // fall through to general settings
+    }
+  }
+
   try {
-    // Request direct exemption dialog for this package
+    // Google Play compliant: open system Battery Optimization settings without REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
     await IntentLauncher.startActivityAsync(
-      IntentLauncher.ActivityAction.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-      {
-        data: `package:${ANDROID_PACKAGE_NAME}`,
-      }
+      IntentLauncher.ActivityAction.IGNORE_BATTERY_OPTIMIZATION_SETTINGS
     );
   } catch {
-    try {
-      // Fallback to general Battery Optimization list
-      await IntentLauncher.startActivityAsync(
-        IntentLauncher.ActivityAction.IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-      );
-    } catch {
-      await Linking.openSettings();
-    }
+    await openAppDetailsSettings();
   }
 }
 

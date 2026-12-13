@@ -1,11 +1,27 @@
 const { getMessagingClient, isFirebaseReady } = require('../config/firebase');
 const User = require('../models/User');
 
+const INVALID_TOKEN_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+  'messaging/invalid-argument',
+  'messaging/mismatched-credential',
+]);
+
+function isInvalidTokenError(code) {
+  return INVALID_TOKEN_CODES.has(code);
+}
+
+function safeFcmText(val, maxLen) {
+  return String(val || '').slice(0, maxLen);
+}
+
 /**
  * Sends a Firebase Cloud Messaging push notification to a user by userId or direct token.
  * Never throws; safely logs failures so business logic is never blocked.
  */
 async function sendPushToUser(userId, { title, body, data = {} }) {
+  let targetToken = null;
   try {
     if (!isFirebaseReady()) {
       return { sent: false, reason: 'firebase_not_configured' };
@@ -15,6 +31,7 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
     if (!user || !user.isActive || !user.fcmToken) {
       return { sent: false, reason: 'no_fcm_token' };
     }
+    targetToken = user.fcmToken;
 
     // FCM data values must all be strings
     const stringData = Object.entries(data).reduce((acc, [key, value]) => {
@@ -23,10 +40,10 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
     }, {});
 
     const message = {
-      token: user.fcmToken,
+      token: targetToken,
       notification: {
-        title,
-        body,
+        title: safeFcmText(title, 100),
+        body: safeFcmText(body, 140),
       },
       data: stringData,
       android: {
@@ -47,11 +64,11 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
     return { sent: true, messageId };
   } catch (err) {
     console.warn(`[FCM] Push failed for user ${userId}:`, err.message);
-    if (
-      err.code === 'messaging/registration-token-not-registered' ||
-      err.code === 'messaging/invalid-registration-token'
-    ) {
-      await User.findByIdAndUpdate(userId, { $set: { fcmToken: null } }).catch(() => {});
+    if (targetToken && isInvalidTokenError(err.code)) {
+      await User.updateOne(
+        { _id: userId, fcmToken: targetToken },
+        { $set: { fcmToken: null } }
+      ).catch(() => {});
     }
     return { sent: false, reason: err.message };
   }
@@ -83,7 +100,8 @@ async function sendPushToUsers(userIds, { title, body, data = {} }) {
     }, {});
 
     let sentCount = 0;
-    const staleUserIds = [];
+    const safeTitle = safeFcmText(title, 100);
+    const safeBody = safeFcmText(body, 140);
 
     const messaging = getMessagingClient();
     if (!messaging) {
@@ -91,35 +109,39 @@ async function sendPushToUsers(userIds, { title, body, data = {} }) {
     }
     for (let i = 0; i < validTargets.length; i += 500) {
       const slice = validTargets.slice(i, i + 500);
-      const res = await messaging.sendEachForMulticast({
-        tokens: slice.map((u) => u.fcmToken),
-        notification: { title, body },
-        data: stringData,
-        android: {
-          priority: 'high',
-          notification: {
-            channelId: 'jgm-dispatch-alerts',
-            sound: 'default',
-            priority: 'max',
+      try {
+        const res = await messaging.sendEachForMulticast({
+          tokens: slice.map((u) => u.fcmToken),
+          notification: { title: safeTitle, body: safeBody },
+          data: stringData,
+          android: {
+            priority: 'high',
+            notification: {
+              channelId: 'jgm-dispatch-alerts',
+              sound: 'default',
+              priority: 'max',
+            },
           },
-        },
-      });
-      sentCount += res.successCount || 0;
-      (res.responses || []).forEach((r, idx) => {
-        if (
-          !r.success &&
-          (r.error?.code === 'messaging/registration-token-not-registered' ||
-            r.error?.code === 'messaging/invalid-registration-token')
-        ) {
-          staleUserIds.push(slice[idx]._id);
-        }
-      });
-    }
+        });
+        sentCount += res.successCount || 0;
 
-    if (staleUserIds.length > 0) {
-      await User.updateMany({ _id: { $in: staleUserIds } }, { $set: { fcmToken: null } }).catch(
-        () => {}
-      );
+        const staleOps = [];
+        (res.responses || []).forEach((r, idx) => {
+          if (!r.success && isInvalidTokenError(r.error?.code)) {
+            staleOps.push({
+              updateOne: {
+                filter: { _id: slice[idx]._id, fcmToken: slice[idx].fcmToken },
+                update: { $set: { fcmToken: null } },
+              },
+            });
+          }
+        });
+        if (staleOps.length > 0) {
+          await User.bulkWrite(staleOps, { ordered: false }).catch(() => {});
+        }
+      } catch (chunkErr) {
+        console.warn('[FCM] Multicast chunk error:', chunkErr.message);
+      }
     }
 
     return { sentCount };

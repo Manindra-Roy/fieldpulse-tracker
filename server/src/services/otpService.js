@@ -107,8 +107,8 @@ function pruneExpired() {
   }
 }
 
-function checkAndRecordPhoneQuota(phone10, now) {
-  const history = (phoneRequestHistory.get(phone10) || []).filter(
+function checkUserQuota(userId, now) {
+  const history = (phoneRequestHistory.get(userId) || []).filter(
     (ts) => now - ts < PHONE_WINDOW_MS
   );
   if (history.length >= MAX_REQUESTS_PER_PHONE_WINDOW) {
@@ -116,9 +116,30 @@ function checkAndRecordPhoneQuota(phone10, now) {
     const waitSec = Math.max(1, Math.ceil((oldest + PHONE_WINDOW_MS - now) / 1000));
     return { allowed: false, waitSec };
   }
-  history.push(now);
-  phoneRequestHistory.set(phone10, history);
   return { allowed: true, waitSec: 0 };
+}
+
+function recordUserQuota(userId, now) {
+  const history = (phoneRequestHistory.get(userId) || []).filter(
+    (ts) => now - ts < PHONE_WINDOW_MS
+  );
+  history.push(now);
+  phoneRequestHistory.set(userId, history);
+}
+
+function findActiveOtpForUser(userId) {
+  for (const entry of activeOtps.values()) {
+    if (entry.userId === userId) return entry;
+  }
+  return null;
+}
+
+function deleteActiveOtpsForUser(userId) {
+  for (const [key, entry] of activeOtps.entries()) {
+    if (entry.userId === userId) {
+      activeOtps.delete(key);
+    }
+  }
 }
 
 function renderSmsContent(otp) {
@@ -247,6 +268,11 @@ async function sendViaFast2Sms(phone10, otp) {
     console.error(`[OTP][Fast2SMS] Upstream error (${res.status}): ${txt.slice(0, 200)}`);
     throw new Error('Failed to send OTP SMS via Fast2SMS');
   }
+  const data = await res.json().catch(() => null);
+  if (data && data.return === false) {
+    console.error('[OTP][Fast2SMS] Provider rejected SMS:', JSON.stringify(data).slice(0, 200));
+    throw new Error('Failed to send OTP SMS via Fast2SMS');
+  }
   return { deliveryMode: 'sms', provider: 'fast2sms' };
 }
 
@@ -270,6 +296,11 @@ async function sendViaMsg91(phone10, otp) {
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     console.error(`[OTP][MSG91] Upstream error (${res.status}): ${txt.slice(0, 200)}`);
+    throw new Error('Failed to send OTP SMS via MSG91');
+  }
+  const data = await res.json().catch(() => null);
+  if (data && String(data.type || '').toLowerCase() === 'error') {
+    console.error('[OTP][MSG91] Provider rejected SMS:', JSON.stringify(data).slice(0, 200));
     throw new Error('Failed to send OTP SMS via MSG91');
   }
   return { deliveryMode: 'sms', provider: 'msg91' };
@@ -355,8 +386,9 @@ async function createAndSendOtp(user, targetOrPhone10) {
     };
   }
 
+  const userId = user._id.toString();
   const now = Date.now();
-  const existing = activeOtps.get(target.key);
+  const existing = activeOtps.get(target.key) || findActiveOtpForUser(userId);
 
   if (existing && existing.cooldownUntil > now) {
     const waitSec = Math.ceil((existing.cooldownUntil - now) / 1000);
@@ -368,7 +400,7 @@ async function createAndSendOtp(user, targetOrPhone10) {
     };
   }
 
-  if (inFlightOtpRequests.has(target.key)) {
+  if (inFlightOtpRequests.has(userId)) {
     return {
       ok: false,
       status: 429,
@@ -386,7 +418,7 @@ async function createAndSendOtp(user, targetOrPhone10) {
     };
   }
 
-  const quota = checkAndRecordPhoneQuota(target.key, now);
+  const quota = checkUserQuota(userId, now);
   if (!quota.allowed) {
     return {
       ok: false,
@@ -397,13 +429,17 @@ async function createAndSendOtp(user, targetOrPhone10) {
   }
 
   const otp = String(crypto.randomInt(100000, 1000000));
-  inFlightOtpRequests.add(target.key);
+  inFlightOtpRequests.add(userId);
   let delivery;
   try {
     delivery = await dispatchOtp(user, target, otp);
   } finally {
-    inFlightOtpRequests.delete(target.key);
+    inFlightOtpRequests.delete(userId);
   }
+
+  recordUserQuota(userId, now);
+  // Revoke any prior active OTP for the same user (prevents dual email+phone active codes)
+  deleteActiveOtpsForUser(userId);
 
   if (activeOtps.size >= MAX_ACTIVE_OTPS) {
     const oldestKey = activeOtps.keys().next().value;
@@ -418,7 +454,7 @@ async function createAndSendOtp(user, targetOrPhone10) {
     otpHash,
     salt,
     devOtp: isDevConsole ? otp : null,
-    userId: user._id.toString(),
+    userId,
     name: user.name,
     role: user.role,
     phone10: target.phone10 || '',
@@ -437,7 +473,7 @@ async function createAndSendOtp(user, targetOrPhone10) {
   return {
     ok: true,
     ...(target.phone10 ? { phone10: target.phone10, maskedPhone: maskPhone(target.phone10) } : {}),
-    ...(delivery.maskedEmail ? { maskedEmail: delivery.maskedEmail } : {}),
+    ...(target.type === 'email' && delivery.maskedEmail ? { maskedEmail: delivery.maskedEmail } : {}),
     expiresInSec: Math.round(OTP_TTL_MS / 1000),
     resendAfterSec: Math.round(RESEND_COOLDOWN_MS / 1000),
     deliveryMode: delivery.deliveryMode,
@@ -484,7 +520,7 @@ function verifyOtpCode(targetOrPhone10, rawCode) {
     };
   }
 
-  activeOtps.delete(target.key);
+  deleteActiveOtpsForUser(entry.userId);
   return { ok: true, userId: entry.userId };
 }
 

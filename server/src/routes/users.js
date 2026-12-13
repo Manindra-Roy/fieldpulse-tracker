@@ -3,16 +3,20 @@ const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const DailySummary = require('../models/DailySummary');
+const DispatchedPin = require('../models/DispatchedPin');
+const Geofence = require('../models/Geofence');
 const { authenticate, authorize, invalidateAuthUserCache } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
 const { evictSocketFromVoiceRoom } = require('../sockets/socketHandler');
 const { invalidateGuiderNameCache } = require('../services/voiceRooms');
 const { normalizeIndianPhone, buildPhoneMatchRegex } = require('../services/otpService');
+const { invalidateAdminIdsCache } = require('./messages');
 
 const router = express.Router();
 
 const VALID_ROLES = new Set(['admin', 'guider', 'agent']);
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function validatePasswordStrength(password) {
   const str = typeof password === 'string' ? password : '';
@@ -52,10 +56,21 @@ async function syncUserSocketRooms(io, user, previousGuiderId, { forceDisconnect
 
     if (teamOrRoleChanged) {
       evictSocketFromVoiceRoom(io, s, 'Your team assignment or role changed.');
+      if (s.data) {
+        s.data.voiceJoinSeq = (s.data.voiceJoinSeq || 0) + 1;
+      }
     }
 
     if (previousGuiderId && previousGuiderId !== nextGuiderId) {
       s.leave(`team_${previousGuiderId}`);
+      if (io && user.isActive && user.role === 'agent') {
+        io.to(`guider_${previousGuiderId}`).emit('guider:presence_changed', {
+          agentId: userId,
+          role: user.role,
+          online: false,
+          lastSeen: new Date().toISOString(),
+        });
+      }
     }
 
     s.leave('admins');
@@ -74,6 +89,14 @@ async function syncUserSocketRooms(io, user, previousGuiderId, { forceDisconnect
       s.join(`agent_${userId}`);
       if (nextGuiderId) {
         s.join(`team_${nextGuiderId}`);
+        if (io && previousGuiderId !== nextGuiderId && user.isActive) {
+          io.to(`guider_${nextGuiderId}`).emit('guider:presence_changed', {
+            agentId: userId,
+            role: user.role,
+            online: true,
+            lastSeen: new Date().toISOString(),
+          });
+        }
       }
     }
 
@@ -85,24 +108,57 @@ async function syncUserSocketRooms(io, user, previousGuiderId, { forceDisconnect
   }
 }
 
-async function unassignOrphanedAgents(io, deactivatedGuiderId) {
+async function unassignOrphanedAgents(io, deactivatedGuiderId, fallbackAdminId = null) {
   const orphans = await User.find({ role: 'agent', guiderId: deactivatedGuiderId })
     .select('_id name role isActive')
     .lean();
   if (orphans.length === 0) return;
 
-  await User.updateMany(
-    { role: 'agent', guiderId: deactivatedGuiderId },
-    { $set: { guiderId: null } }
-  );
-  await DailySummary.updateMany(
-    { agentId: { $in: orphans.map((o) => o._id) }, date: getISTDateString(), 'punchOut.time': null },
-    { $set: { guiderId: null } }
-  );
+  const orphanIds = orphans.map((o) => o._id);
+  const activeDates = [getISTDateString(), getYesterdayISTDateString()];
+
+  await Promise.all([
+    User.updateMany(
+      { role: 'agent', guiderId: deactivatedGuiderId },
+      { $set: { guiderId: null } }
+    ),
+    DailySummary.updateMany(
+      { agentId: { $in: orphanIds }, date: { $in: activeDates }, 'punchOut.time': null },
+      { $set: { guiderId: null } }
+    ),
+    ...(fallbackAdminId
+      ? [
+          DispatchedPin.updateMany(
+            {
+              agentId: { $in: orphanIds },
+              guiderId: deactivatedGuiderId,
+              status: { $in: ['assigned', 'arrived'] },
+            },
+            { $set: { guiderId: fallbackAdminId } }
+          ),
+        ]
+      : []),
+    Geofence.updateMany(
+      { guiderId: deactivatedGuiderId },
+      { $pull: { assignedAgentIds: { $in: orphanIds } } }
+    ),
+  ]);
+
   for (const ag of orphans) {
     const updatedStub = { ...ag, guiderId: null };
     invalidateAuthUserCache(ag._id);
+    const prevState = telemetryEngine.activeAgents.get(ag._id.toString());
     telemetryEngine.syncUserUpdate(updatedStub);
+    if (io && prevState) {
+      io.to(`guider_${deactivatedGuiderId.toString()}`).emit('guider:agent_punched_out', {
+        agentId: ag._id.toString(),
+        role: ag.role || 'agent',
+        name: ag.name,
+        guiderId: null,
+        date: prevState.date,
+        reassigned: true,
+      });
+    }
     await syncUserSocketRooms(io, updatedStub, deactivatedGuiderId.toString());
   }
 }
@@ -162,24 +218,29 @@ router.get('/', authenticate, async (req, res, next) => {
 router.post('/', authenticate, authorize('admin'), async (req, res, next) => {
   try {
     const { name, email, password, phone, employeeCode, role, guiderId } = req.body || {};
-    if (!name || !email || !password || !role) {
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const rawEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
+    if (!cleanName || !rawEmail || typeof password !== 'string' || !password || !role) {
       return res.status(400).json({ error: 'name, email, password, and role are required' });
+    }
+    if (!EMAIL_REGEX.test(rawEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address' });
     }
     if (!['admin', 'guider', 'agent'].includes(role)) {
       return res.status(400).json({ error: 'Invalid role' });
     }
-    const pwErr = validatePasswordStrength(String(password));
+    const pwErr = validatePasswordStrength(password);
     if (pwErr) {
       return res.status(400).json({ error: pwErr });
     }
 
-    const normalizedEmail = String(email).toLowerCase().trim();
+    const normalizedEmail = rawEmail;
     const existing = await User.findOne({ email: normalizedEmail }).lean();
     if (existing) {
       return res.status(409).json({ error: 'Email already exists' });
     }
 
-    const cleanedPhone = phone ? String(phone).trim() : '';
+    const cleanedPhone = typeof phone === 'string' ? phone.trim() : '';
     if (cleanedPhone && (await hasConflictingPhone(cleanedPhone))) {
       return res.status(409).json({
         error: 'This mobile number is already registered to another active account',
@@ -188,7 +249,7 @@ router.post('/', authenticate, authorize('admin'), async (req, res, next) => {
 
     let resolvedGuiderId = null;
     if (role === 'agent' && guiderId) {
-      if (!mongoose.Types.ObjectId.isValid(guiderId)) {
+      if (typeof guiderId !== 'string' || !mongoose.Types.ObjectId.isValid(guiderId)) {
         return res.status(400).json({ error: 'Invalid guiderId' });
       }
       const guider = await User.findById(guiderId).select('role isActive').lean();
@@ -198,17 +259,20 @@ router.post('/', authenticate, authorize('admin'), async (req, res, next) => {
       resolvedGuiderId = guiderId;
     }
 
-    const passwordHash = await bcrypt.hash(String(password), 10);
+    const passwordHash = await bcrypt.hash(password, 10);
     const created = await User.create({
-      name: String(name).trim(),
+      name: cleanName,
       email: normalizedEmail,
       passwordHash,
-      phone: phone ? String(phone).trim() : '',
-      employeeCode: employeeCode ? String(employeeCode).trim() : '',
+      phone: cleanedPhone,
+      employeeCode: typeof employeeCode === 'string' ? employeeCode.trim() : '',
       role,
       guiderId: resolvedGuiderId,
       isActive: true,
     });
+    if (role === 'admin') {
+      invalidateAdminIdsCache();
+    }
 
     return res.status(201).json({ user: created.toSafeJSON() });
   } catch (err) {
@@ -239,15 +303,25 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
       }
     }
 
+    if (isActive !== undefined && typeof isActive !== 'boolean') {
+      return res.status(400).json({ error: 'isActive must be a boolean' });
+    }
+
     const updates = {};
     if (name !== undefined && name !== null) {
-      const trimmed = String(name).trim();
+      if (typeof name !== 'string') {
+        return res.status(400).json({ error: 'Name must be a string' });
+      }
+      const trimmed = name.trim();
       if (!trimmed) return res.status(400).json({ error: 'Name cannot be empty' });
       updates.name = trimmed;
     }
     if (phone !== undefined) {
-      const cleanedPhone = phone === null ? '' : String(phone).trim();
-      const willBeActive = isActive !== undefined ? Boolean(isActive) : existing.isActive;
+      if (phone !== null && typeof phone !== 'string') {
+        return res.status(400).json({ error: 'Phone must be a string' });
+      }
+      const cleanedPhone = phone === null ? '' : phone.trim();
+      const willBeActive = isActive !== undefined ? isActive : existing.isActive;
       if (willBeActive && cleanedPhone && (await hasConflictingPhone(cleanedPhone, existing._id))) {
         return res.status(409).json({
           error: 'This mobile number is already registered to another active account',
@@ -262,7 +336,10 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
       }
     }
     if (employeeCode !== undefined) {
-      updates.employeeCode = employeeCode === null ? '' : String(employeeCode).trim();
+      if (employeeCode !== null && typeof employeeCode !== 'string') {
+        return res.status(400).json({ error: 'employeeCode must be a string' });
+      }
+      updates.employeeCode = employeeCode === null ? '' : employeeCode.trim();
     }
 
     const effectiveRole = role !== undefined ? role : existing.role;
@@ -326,25 +403,115 @@ router.patch('/:id', authenticate, authorize('admin'), async (req, res, next) =>
     const io = req.app.get('io');
     const prevGuiderId = existing.guiderId ? existing.guiderId.toString() : null;
     const nextGuiderId = updated.guiderId ? updated.guiderId.toString() : null;
+    const prevRamState = telemetryEngine.activeAgents.get(updated._id.toString());
 
     if (prevGuiderId !== nextGuiderId) {
-      await DailySummary.updateMany(
-        {
-          agentId: updated._id,
-          date: { $in: [getISTDateString(), getYesterdayISTDateString()] },
-          'punchOut.time': null,
-        },
-        { $set: { guiderId: updated.guiderId || null } }
-      );
+      await Promise.all([
+        DailySummary.updateMany(
+          {
+            agentId: updated._id,
+            date: { $in: [getISTDateString(), getYesterdayISTDateString()] },
+            'punchOut.time': null,
+          },
+          { $set: { guiderId: updated.guiderId || null } }
+        ),
+        DispatchedPin.updateMany(
+          {
+            agentId: updated._id,
+            status: { $in: ['assigned', 'arrived'] },
+          },
+          { $set: { guiderId: updated.guiderId || req.user._id } }
+        ),
+        Geofence.updateMany(
+          nextGuiderId
+            ? { guiderId: { $ne: updated.guiderId }, assignedAgentIds: updated._id }
+            : { assignedAgentIds: updated._id },
+          { $pull: { assignedAgentIds: updated._id } }
+        ),
+      ]);
     }
 
+    let geofencesChanged = prevGuiderId !== nextGuiderId;
+
     if (existing.role === 'guider' && (updated.role !== 'guider' || !updated.isActive)) {
-      await unassignOrphanedAgents(io, updated._id);
+      await unassignOrphanedAgents(io, updated._id, req.user._id);
+    }
+
+    // Prevent guider->admin promotion from silently turning team fences into org-wide fences
+    if (existing.role === 'guider' && updated.role === 'admin') {
+      const preserved = await Geofence.updateMany(
+        { guiderId: updated._id, scope: { $exists: false }, assignedAgentIds: { $size: 0 } },
+        { $set: { scope: 'team' } }
+      );
+      if (preserved.modifiedCount > 0) geofencesChanged = true;
+    }
+
+    if (!updated.isActive || (existing.role !== updated.role && updated.role === 'agent')) {
+      const deactivatedFences = await Geofence.updateMany(
+        { guiderId: updated._id, isActive: true },
+        { $set: { isActive: false } }
+      );
+      const pulledFences = await Geofence.updateMany(
+        { assignedAgentIds: updated._id },
+        { $pull: { assignedAgentIds: updated._id } }
+      );
+      if (deactivatedFences.modifiedCount > 0 || pulledFences.modifiedCount > 0) {
+        geofencesChanged = true;
+      }
+    }
+
+    if (existing.role === 'admin' || updated.role === 'admin') {
+      invalidateAdminIdsCache();
     }
 
     invalidateAuthUserCache(updated._id);
     invalidateGuiderNameCache(updated._id);
+
+    if ((!updated.isActive || !['agent', 'guider'].includes(updated.role)) && prevRamState) {
+      await telemetryEngine.flushAgentLocations(updated._id.toString()).catch(() => {});
+    }
+
     telemetryEngine.syncUserUpdate(updated);
+    if (geofencesChanged) {
+      await telemetryEngine.reloadGeofences();
+    }
+
+    if (io && prevRamState) {
+      if (!updated.isActive || !['agent', 'guider'].includes(updated.role)) {
+        const outPayload = {
+          agentId: updated._id.toString(),
+          role: existing.role,
+          name: updated.name,
+          guiderId: prevGuiderId,
+          date: prevRamState.date,
+          deactivated: !updated.isActive,
+        };
+        if (prevGuiderId) {
+          io.to(`guider_${prevGuiderId}`).emit('guider:agent_punched_out', outPayload);
+        }
+        io.to('admins').emit('guider:agent_punched_out', outPayload);
+      } else if (prevGuiderId !== nextGuiderId) {
+        if (prevGuiderId) {
+          io.to(`guider_${prevGuiderId}`).emit('guider:agent_punched_out', {
+            agentId: updated._id.toString(),
+            role: updated.role,
+            name: updated.name,
+            guiderId: prevGuiderId,
+            date: prevRamState.date,
+            reassigned: true,
+          });
+        }
+        const nextState = telemetryEngine.activeAgents.get(updated._id.toString());
+        if (nextState) {
+          const serialized = telemetryEngine.serializeAgentState(nextState);
+          if (nextGuiderId) {
+            io.to(`guider_${nextGuiderId}`).emit('guider:agent_moved', serialized);
+          }
+          io.to('admins').emit('guider:agent_moved', serialized);
+        }
+      }
+    }
+
     await syncUserSocketRooms(io, updated, prevGuiderId, {
       forceDisconnect: shouldRevokeSessions,
       previousRole: existing.role,
@@ -376,17 +543,55 @@ router.delete('/:id', authenticate, authorize('admin'), async (req, res, next) =
     }
 
     const io = req.app.get('io');
+    const prevGuiderId = deleted.guiderId ? deleted.guiderId.toString() : null;
+    const prevRamState = telemetryEngine.activeAgents.get(deleted._id.toString());
+
     if (deleted.role === 'guider') {
-      await unassignOrphanedAgents(io, deleted._id);
+      await unassignOrphanedAgents(io, deleted._id, req.user._id);
+    }
+
+    const [deactivatedFences, pulledFences] = await Promise.all([
+      Geofence.updateMany({ guiderId: deleted._id, isActive: true }, { $set: { isActive: false } }),
+      Geofence.updateMany(
+        { assignedAgentIds: deleted._id },
+        { $pull: { assignedAgentIds: deleted._id } }
+      ),
+    ]);
+
+    if (deleted.role === 'admin') {
+      invalidateAdminIdsCache();
     }
 
     invalidateAuthUserCache(deleted._id);
     invalidateGuiderNameCache(deleted._id);
+
+    if (prevRamState) {
+      await telemetryEngine.flushAgentLocations(deleted._id.toString()).catch(() => {});
+    }
     telemetryEngine.syncUserUpdate(deleted);
+    if (deactivatedFences.modifiedCount > 0 || pulledFences.modifiedCount > 0) {
+      await telemetryEngine.reloadGeofences();
+    }
+
+    if (io && prevRamState) {
+      const outPayload = {
+        agentId: deleted._id.toString(),
+        role: deleted.role,
+        name: deleted.name,
+        guiderId: prevGuiderId,
+        date: prevRamState.date,
+        deactivated: true,
+      };
+      if (prevGuiderId) {
+        io.to(`guider_${prevGuiderId}`).emit('guider:agent_punched_out', outPayload);
+      }
+      io.to('admins').emit('guider:agent_punched_out', outPayload);
+    }
+
     await syncUserSocketRooms(
       io,
       deleted,
-      deleted.guiderId ? deleted.guiderId.toString() : null
+      prevGuiderId
     );
 
     return res.json({ success: true, user: deleted.toSafeJSON() });

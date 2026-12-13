@@ -1,9 +1,17 @@
 const DailySummary = require('../models/DailySummary');
 const DispatchedPin = require('../models/DispatchedPin');
-const { formatISTDateTime, getISTDateString, isValidCalendarDateString } = require('../utils/istDate');
+const {
+  formatISTDateTime,
+  getISTDateString,
+  getYesterdayISTDateString,
+  isValidCalendarDateString,
+} = require('../utils/istDate');
 const { telemetryEngine } = require('./telemetryEngine');
 
 const MAX_EXPORT_RANGE_DAYS = 90;
+const MAX_XLSX_SUMMARY_ROWS = 5000;
+const MAX_XLSX_PIN_ROWS = 10000;
+const MAX_CSV_SUMMARY_ROWS = 20000;
 
 let cachedXlsx = null;
 function getXlsx() {
@@ -38,7 +46,7 @@ function safeCellString(value) {
   if (str.length > 32000) {
     str = `${str.slice(0, 31997)}...`;
   }
-  if (/^[=+\-@\t\r]/.test(str)) {
+  if (/^[\s\r\n]*[=+\-@]/.test(str)) {
     str = `'${str}`;
   }
   return str;
@@ -56,6 +64,7 @@ function safePhotoCell(url) {
  */
 async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId }) {
   const todayIST = getISTDateString();
+  const yesterdayIST = getYesterdayISTDateString();
   if (startDate !== undefined && startDate !== '' && !isValidCalendarDateString(startDate)) {
     const err = new Error('Invalid startDate; expected a valid YYYY-MM-DD calendar date');
     err.statusCode = 400;
@@ -96,10 +105,12 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
     pinFilter.guiderId = guiderId;
   }
 
+  const summaryLimit = format === 'csv' ? MAX_CSV_SUMMARY_ROWS : MAX_XLSX_SUMMARY_ROWS;
   const summaryQuery = DailySummary.find(summaryFilter)
     .populate('agentId', 'name email phone employeeCode role')
     .populate('guiderId', 'name email')
     .sort({ date: -1, 'punchIn.time': -1 })
+    .limit(summaryLimit)
     .lean();
 
   const pinQuery =
@@ -109,14 +120,18 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
           .populate('agentId', 'name email phone employeeCode role')
           .populate('guiderId', 'name')
           .sort({ date: -1, createdAt: -1 })
+          .limit(MAX_XLSX_PIN_ROWS)
           .lean();
 
   const [summaries, pins] = await Promise.all([summaryQuery, pinQuery]);
 
   const summaryRows = summaries.map((s) => {
     const agId = s.agentId?._id ? s.agentId._id.toString() : String(s.agentId);
-    const ram =
-      s.date === todayIST && !s.punchOut?.time ? telemetryEngine.activeAgents.get(agId) : null;
+    const activeRam =
+      !s.punchOut?.time && (s.date === todayIST || s.date === yesterdayIST)
+        ? telemetryEngine.activeAgents.get(agId)
+        : null;
+    const ram = activeRam && activeRam.date === s.date ? activeRam : null;
     const liveDistanceMeters = Math.max(
       s.liveDistanceMeters || 0,
       Math.round(ram?.liveDistanceMeters || 0)
@@ -163,6 +178,17 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
     Photo_URL: safePhotoCell(p.photoUrl),
   }));
 
+  if (summaries.length >= summaryLimit) {
+    summaryRows.push({
+      Date_IST: `TRUNCATED at ${summaryLimit} rows — narrow date range to export all records`,
+    });
+  }
+  if (pins.length >= MAX_XLSX_PIN_ROWS) {
+    visitRows.push({
+      Date_IST: `TRUNCATED at ${MAX_XLSX_PIN_ROWS} rows — narrow date range to export all visits`,
+    });
+  }
+
   const summarySheetRows =
     summaryRows.length > 0 ? summaryRows : [{ Notice: 'No daily summaries in selected date range' }];
 
@@ -193,4 +219,4 @@ async function buildReportBuffer({ format = 'xlsx', startDate, endDate, guiderId
   };
 }
 
-module.exports = { buildReportBuffer, rowsToCsv };
+module.exports = { buildReportBuffer, rowsToCsv, safeCellString };

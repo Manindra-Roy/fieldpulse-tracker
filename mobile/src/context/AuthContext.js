@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
   apiRequest,
@@ -14,7 +15,11 @@ import {
 } from '../services/notifications';
 import { setActiveQueueUserId, stopBackgroundTracking } from '../services/locationTask';
 import { clearQueuedLocationsForOtherUsers } from '../services/offlineQueue';
-import { playMobileVoiceUrl, stopMobileVoicePlayback } from '../services/voiceService';
+import {
+  isMobileVoiceRecording,
+  playMobileVoiceUrl,
+  stopMobileVoicePlayback,
+} from '../services/voiceService';
 
 const CACHED_USER_KEY = 'jgm_agent_cached_user';
 const AuthContext = createContext(null);
@@ -54,6 +59,7 @@ export function AuthProvider({ children }) {
 
   const pinListenersRef = useRef(new Set());
   const chatListenersRef = useRef(new Set());
+  const updateListenersRef = useRef(new Set());
   const beforeLogoutHooksRef = useRef(new Set());
   const isLiveVoiceActiveCheckRef = useRef(null);
   const loggingOutRef = useRef(false);
@@ -81,6 +87,11 @@ export function AuthProvider({ children }) {
   const subscribeChatEvents = useCallback((fn) => {
     chatListenersRef.current.add(fn);
     return () => chatListenersRef.current.delete(fn);
+  }, []);
+
+  const subscribeUpdateEvents = useCallback((fn) => {
+    updateListenersRef.current.add(fn);
+    return () => updateListenersRef.current.delete(fn);
   }, []);
 
   const logout = useCallback(async ({ skipServerLogout = false } = {}) => {
@@ -153,11 +164,7 @@ export function AuthProvider({ children }) {
           const data = await apiRequest('/api/auth/me', { timeoutMs: 8000 });
           if (cancelled || sessionEpochRef.current !== bootEpoch) return;
           if (data.user?.role !== 'agent') {
-            await stopBackgroundTracking({ drainAll: false }).catch(() => {});
-            setActiveQueueUserId(null);
-            await saveToken(null);
-            await saveCachedUser(null);
-            setUser(null);
+            await logout({ skipServerLogout: true });
           } else {
             setActiveQueueUserId(data.user?.id || null);
             setUser(data.user);
@@ -166,12 +173,8 @@ export function AuthProvider({ children }) {
         } catch (err) {
           if (cancelled || sessionEpochRef.current !== bootEpoch) return;
           if (err?.status === 401 || err?.status === 403) {
-            // Token expired/revoked — stop background GPS and clear credentials
-            await stopBackgroundTracking({ drainAll: false }).catch(() => {});
-            setActiveQueueUserId(null);
-            await saveToken(null);
-            await saveCachedUser(null);
-            setUser(null);
+            // Token expired/revoked — perform complete session cleanup
+            await logout({ skipServerLogout: true });
           } else if (!hydratedFromCache && cached && cached.role === 'agent') {
             setActiveQueueUserId(cached.id || null);
             setUser(cached);
@@ -186,7 +189,7 @@ export function AuthProvider({ children }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [logout]);
 
   const userId = user?.id || null;
 
@@ -195,18 +198,39 @@ export function AuthProvider({ children }) {
 
     let cancelled = false;
     let activeSocket = null;
-    registerFcmPushToken();
-    const tokenSub = subscribeFcmTokenRotation();
+    let fcmRegistered = false;
+    let settingsLoaded = false;
 
-    apiRequest('/api/settings', { timeoutMs: 8000 })
-      .then((res) => {
-        if (!cancelled && res?.settings) {
-          setAppSettings({
-            requireVisitOutcomeForm: Boolean(res.settings.requireVisitOutcomeForm),
-          });
-        }
-      })
-      .catch(() => {});
+    const syncSessionPrereqs = () => {
+      if (cancelled) return;
+      if (!fcmRegistered) {
+        registerFcmPushToken()
+          .then((tok) => {
+            if (!cancelled && tok) fcmRegistered = true;
+          })
+          .catch(() => {});
+      }
+      if (!settingsLoaded) {
+        apiRequest('/api/settings', { timeoutMs: 8000 })
+          .then((res) => {
+            if (!cancelled && res?.settings) {
+              settingsLoaded = true;
+              setAppSettings({
+                requireVisitOutcomeForm: Boolean(res.settings.requireVisitOutcomeForm),
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    syncSessionPrereqs();
+    const tokenSub = subscribeFcmTokenRotation();
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        syncSessionPrereqs();
+      }
+    });
 
     const handleAppSettingsUpdated = (nextSettings) => {
       if (!cancelled && nextSettings && typeof nextSettings === 'object') {
@@ -214,6 +238,17 @@ export function AuthProvider({ children }) {
           requireVisitOutcomeForm: Boolean(nextSettings.requireVisitOutcomeForm),
         });
       }
+    };
+
+    const handleAppUpdateAvailable = (payload) => {
+      if (cancelled || !payload) return;
+      updateListenersRef.current.forEach((cb) => {
+        try {
+          cb(payload);
+        } catch {
+          // ignore
+        }
+      });
     };
 
     const notifyPin = (evt) => {
@@ -249,6 +284,13 @@ export function AuthProvider({ children }) {
 
     const handlePinUpdated = (pin) => {
       notifyPin({ type: 'updated', pin, ts: Date.now() });
+      if (pin?.status === 'cancelled') {
+        presentLocalAlert(
+          `Pin Cancelled: ${pin.title || 'Field Pin'}`,
+          pin.remarks || 'Your guider has cancelled this pin assignment.',
+          { type: 'PIN_CANCELLED', pinId: pin._id }
+        );
+      }
     };
 
     const handleChatMessage = (msg) => {
@@ -288,7 +330,7 @@ export function AuthProvider({ children }) {
       });
 
       const liveVoiceActive = Boolean(isLiveVoiceActiveCheckRef.current?.());
-      if (walkieAutoPlayRef.current && !liveVoiceActive) {
+      if (walkieAutoPlayRef.current && !liveVoiceActive && !isMobileVoiceRecording()) {
         setNowPlayingVoice(clip);
         playMobileVoiceUrl(clip.audioUrl, clip._id, (status) => {
           if (status.finished) {
@@ -306,9 +348,13 @@ export function AuthProvider({ children }) {
       const msg = String(err?.message || '').toLowerCase();
       if (
         msg.includes('invalid or expired') ||
+        msg.includes('expired') ||
         msg.includes('inactive') ||
         msg.includes('revoked') ||
-        msg.includes('required')
+        msg.includes('required') ||
+        msg.includes('field agents only') ||
+        msg.includes('web dashboard') ||
+        msg.includes('client_not_allowed')
       ) {
         logout({ skipServerLogout: true });
       }
@@ -323,9 +369,11 @@ export function AuthProvider({ children }) {
         }
         activeSocket = sock;
 
+        sock.on('connect', syncSessionPrereqs);
         sock.on('agent:pin_dispatched', handlePinDispatched);
         sock.on('agent:pin_updated', handlePinUpdated);
         sock.on('app:settings_updated', handleAppSettingsUpdated);
+        sock.on('app:update_available', handleAppUpdateAvailable);
         sock.on('chat:message', handleChatMessage);
         sock.on('voice:talking', handleVoiceTalking);
         sock.on('voice:clip', handleVoiceClip);
@@ -339,10 +387,13 @@ export function AuthProvider({ children }) {
     return () => {
       cancelled = true;
       tokenSub?.remove?.();
+      appStateSub?.remove?.();
       if (activeSocket) {
+        activeSocket.off('connect', syncSessionPrereqs);
         activeSocket.off('agent:pin_dispatched', handlePinDispatched);
         activeSocket.off('agent:pin_updated', handlePinUpdated);
         activeSocket.off('app:settings_updated', handleAppSettingsUpdated);
+        activeSocket.off('app:update_available', handleAppUpdateAvailable);
         activeSocket.off('chat:message', handleChatMessage);
         activeSocket.off('voice:talking', handleVoiceTalking);
         activeSocket.off('voice:clip', handleVoiceClip);
@@ -418,6 +469,7 @@ export function AuthProvider({ children }) {
         appSettings,
         subscribePinEvents,
         subscribeChatEvents,
+        subscribeUpdateEvents,
         walkieAutoPlay,
         setWalkieAutoPlay,
         activeSpeaker,

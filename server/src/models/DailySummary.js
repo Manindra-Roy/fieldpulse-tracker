@@ -6,7 +6,7 @@ const punchSchema = new mongoose.Schema(
     lat: { type: Number, default: null },
     lng: { type: Number, default: null },
     accuracy: { type: Number, default: null },
-    address: { type: String, default: '' },
+    address: { type: String, default: '', maxlength: 500 },
   },
   { _id: false }
 );
@@ -71,6 +71,10 @@ const dailySummarySchema = new mongoose.Schema(
       type: lastValidPointSchema,
       default: () => ({}),
     },
+    lastRecordedTimestamp: {
+      type: Number,
+      default: 0,
+    },
     lastBattery: {
       type: Number,
       default: null,
@@ -93,5 +97,6 @@ const dailySummarySchema = new mongoose.Schema(
 // Unique per agent per IST date
 dailySummarySchema.index({ agentId: 1, date: 1 }, { unique: true });
 dailySummarySchema.index({ date: 1, guiderId: 1 });
+dailySummarySchema.index({ guiderId: 1, date: -1 });
 
 module.exports = mongoose.model('DailySummary', dailySummarySchema);

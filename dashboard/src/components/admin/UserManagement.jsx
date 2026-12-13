@@ -6,7 +6,7 @@ import { useAuth } from '../../context/AuthContext';
 import { getInitials } from '../../utils/formatters';
 
 export default function UserManagement({ onUsersChanged }) {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, updateUser } = useAuth();
   const [users, setUsers] = useState([]);
   const [activeOtps, setActiveOtps] = useState([]);
   const [otpViewerEnabled, setOtpViewerEnabled] = useState(false);
@@ -246,10 +246,13 @@ export default function UserManagement({ onUsersChanged }) {
       if (editForm.password.trim()) {
         payload.password = editForm.password.trim();
       }
-      await apiRequest(`/api/users/${editingUser.id}`, {
+      const res = await apiRequest(`/api/users/${editingUser.id}`, {
         method: 'PATCH',
         body: payload,
       });
+      if (editingUser.id === currentUser?.id && res?.user) {
+        updateUser(res.user);
+      }
       setEditingUser(null);
       setEditError('');
       await loadUsers();
@@ -384,7 +387,7 @@ export default function UserManagement({ onUsersChanged }) {
                   <div className="min-w-0">
                     <div className="truncate text-xs font-bold text-slate-900">{item.name}</div>
                     <div className="text-[11px] font-medium text-slate-500">
-                      +91 {item.phone} · {Math.ceil(item.expiresInSec / 60)}m left
+                      {item.phone ? `+91 ${item.phone}` : 'Email OTP'} · {Math.ceil(item.expiresInSec / 60)}m left
                     </div>
                   </div>
                   <span className="ml-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 font-mono text-sm font-extrabold tracking-widest text-amber-800">

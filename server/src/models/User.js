@@ -19,11 +19,17 @@ const userSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+      maxlength: 30,
+    },
+    normalizedPhone: {
+      type: String,
+      default: null,
     },
     employeeCode: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 40,
     },
     avatarUrl: {
       type: String,
@@ -65,6 +71,51 @@ const userSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+userSchema.index(
+  { normalizedPhone: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      isActive: true,
+      normalizedPhone: { $type: 'string' },
+    },
+  }
+);
+userSchema.index({ fcmToken: 1 }, { sparse: true });
+
+function extractNormalizedIndianPhone(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10 && /^[6-9]/.test(digits)) return digits;
+  if (digits.length === 12 && digits.startsWith('91') && /^[6-9]/.test(digits.slice(2))) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0') && /^[6-9]/.test(digits.slice(1))) {
+    return digits.slice(1);
+  }
+  return null;
+}
+
+userSchema.pre('save', function syncNormalizedPhone(next) {
+  if (this.isModified('phone') || this.isNew) {
+    this.normalizedPhone = extractNormalizedIndianPhone(this.phone);
+  }
+  return next();
+});
+
+userSchema.pre('findOneAndUpdate', function syncNormalizedPhoneOnUpdate(next) {
+  const update = this.getUpdate() || {};
+  const setObj = update.$set || update;
+  if (Object.prototype.hasOwnProperty.call(setObj, 'phone')) {
+    const norm = extractNormalizedIndianPhone(setObj.phone);
+    if (update.$set) {
+      update.$set.normalizedPhone = norm;
+    } else {
+      update.normalizedPhone = norm;
+    }
+  }
+  return next();
+});
 
 userSchema.methods.toSafeJSON = function toSafeJSON() {
   return {

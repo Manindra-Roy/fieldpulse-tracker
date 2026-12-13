@@ -49,11 +49,19 @@ export default function CheckInScreen({ route, navigation }) {
   const [gpsError, setGpsError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
+  const isMountedRef = useRef(true);
   const cameraRef = useRef(null);
   const currentLocRef = useRef(null);
   const gpsErrorRef = useRef('');
   currentLocRef.current = currentLoc;
   gpsErrorRef.current = gpsError;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Check-Out form fields
   const [leadName, setLeadName] = useState('');
@@ -81,24 +89,32 @@ export default function CheckInScreen({ route, navigation }) {
     }
   }, [routePin?._id, routePin?.status, routePin?.updatedAt]);
 
-  // Recover photo ONLY if Android killed RN Activity while Check-In native live camera was open
+  // Recover photo ONLY if Android killed RN Activity while Check-In native live camera was open for this pin
   useEffect(() => {
     (async () => {
       try {
-        const purpose = await SecureStore.getItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => null);
-        if (purpose !== 'checkin_camera') return;
+        const rawPurpose = await SecureStore.getItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => null);
+        if (!rawPurpose) return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawPurpose);
+        } catch {
+          parsed = { purpose: rawPurpose, pinId: null };
+        }
+        if (parsed?.purpose !== 'checkin_camera') return;
+        if (parsed.pinId && parsed.pinId !== routePin?._id) return;
         await SecureStore.deleteItemAsync(PENDING_PICKER_PURPOSE_KEY).catch(() => {});
         const pending = await ImagePicker.getPendingResultAsync?.();
         const first = Array.isArray(pending) ? pending[0] : pending;
         const uri = first && !first.canceled ? first.assets?.[0]?.uri : null;
-        if (uri) {
+        if (uri && isMountedRef.current) {
           await compressAndStorePhoto(uri);
         }
       } catch {
         // ignore recovery errors
       }
     })();
-  }, []);
+  }, [routePin?._id]);
 
   // Subscribe to real-time pin updates (avoids stale latestPinEvent reverting arrived -> assigned)
   useEffect(() => {
@@ -121,13 +137,16 @@ export default function CheckInScreen({ route, navigation }) {
   }, []);
 
   useEffect(() => {
-    if (!pin || !Number.isFinite(pin.lat) || !Number.isFinite(pin.lng)) return undefined;
+    if (!pin || pin.status !== 'assigned' || !Number.isFinite(pin.lat) || !Number.isFinite(pin.lng)) {
+      return undefined;
+    }
     setGpsError('');
     return startReliableForegroundWatch({
       timeInterval: 3000,
       allowStaleSeed: true,
       promptIfNeeded: true,
       onLocation: (coords) => {
+        if (!isMountedRef.current) return;
         setGpsError('');
         setCurrentLoc(coords);
         const dist = Math.round(
@@ -136,10 +155,11 @@ export default function CheckInScreen({ route, navigation }) {
         setDistanceMeters(dist);
       },
       onError: (msg) => {
+        if (!isMountedRef.current) return;
         setGpsError(msg || 'Unable to start GPS watcher. Check Location Services.');
       },
     });
-  }, [pin?.lat, pin?.lng, gpsRetryNonce]);
+  }, [pin?.status, pin?.lat, pin?.lng, gpsRetryNonce]);
 
   async function compressAndStorePhoto(rawUri) {
     // Compress photo via expo-image-manipulator per AGENTS.md Rule 5 (width: 1024, compress: 0.65)
@@ -179,7 +199,10 @@ export default function CheckInScreen({ route, navigation }) {
 
       let result;
       try {
-        await SecureStore.setItemAsync(PENDING_PICKER_PURPOSE_KEY, 'checkin_camera').catch(() => {});
+        await SecureStore.setItemAsync(
+          PENDING_PICKER_PURPOSE_KEY,
+          JSON.stringify({ purpose: 'checkin_camera', pinId: pin?._id || null })
+        ).catch(() => {});
         result = await ImagePicker.launchCameraAsync({
           mediaTypes: ['images'],
           cameraType: ImagePicker.CameraType.back,
@@ -300,30 +323,35 @@ export default function CheckInScreen({ route, navigation }) {
         method: 'POST',
         body: formData,
       });
+      if (!isMountedRef.current) return;
       setPin(res.pin);
       if (res.autoCompleted || res.pin?.status === 'completed') {
         Alert.alert(
           'Visit Verified & Completed',
           `Location & live photo verified at ${res.distanceMeters}m from pin.`,
-          [{ text: 'OK', onPress: () => navigation.goBack() }]
+          [{ text: 'OK', onPress: () => isMountedRef.current && navigation.goBack() }]
         );
       } else {
         Alert.alert('Geo-Verified Check-In', `Checked in at ${res.distanceMeters}m from pin!`);
       }
     } catch (err) {
-      Alert.alert('Check-In Blocked', err.message || 'Could not complete check-in');
+      if (isMountedRef.current) {
+        Alert.alert('Check-In Blocked', err.message || 'Could not complete check-in');
+      }
     } finally {
       submittingRef.current = false;
-      setSubmitting(false);
+      if (isMountedRef.current) setSubmitting(false);
     }
   }
 
   async function handleCheckOut() {
+    if (submittingRef.current) return;
     if (!leadName.trim() || !outcome.trim()) {
       Alert.alert('Required Fields', 'Enter Lead/Shop Contact Name and Visit Outcome.');
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const res = await apiRequest(`/api/pins/${pin._id}/check-out`, {
@@ -340,14 +368,18 @@ export default function CheckInScreen({ route, navigation }) {
           remarks: remarks.trim(),
         },
       });
+      if (!isMountedRef.current) return;
       setPin(res.pin);
       Alert.alert('Visit Completed', 'Check-out saved and visit counter updated.', [
-        { text: 'OK', onPress: () => navigation.goBack() },
+        { text: 'OK', onPress: () => isMountedRef.current && navigation.goBack() },
       ]);
     } catch (err) {
-      Alert.alert('Check-Out Failed', err.message || 'Could not complete visit');
+      if (isMountedRef.current) {
+        Alert.alert('Check-Out Failed', err.message || 'Could not complete visit');
+      }
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (isMountedRef.current) setSubmitting(false);
     }
   }
 
@@ -429,13 +461,15 @@ export default function CheckInScreen({ route, navigation }) {
           </View>
         )}
 
-        <ProximityRadar
-          title={pin.title}
-          address={pin.address}
-          distanceMeters={distanceMeters}
-          maxDistance={MAX_CHECKIN_DISTANCE_M}
-          gpsError={gpsError}
-        />
+        {pin.status === 'assigned' && (
+          <ProximityRadar
+            title={pin.title}
+            address={pin.address}
+            distanceMeters={distanceMeters}
+            maxDistance={MAX_CHECKIN_DISTANCE_M}
+            gpsError={gpsError}
+          />
+        )}
 
         {pin.status === 'completed' || pin.status === 'cancelled' ? (
           <View style={styles.card}>

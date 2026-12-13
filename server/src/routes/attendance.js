@@ -4,7 +4,7 @@ const DailySummary = require('../models/DailySummary');
 const LocationLog = require('../models/LocationLog');
 const DispatchedPin = require('../models/DispatchedPin');
 const { authenticate, authorize } = require('../middleware/auth');
-const { getISTDateString, getYesterdayISTDateString } = require('../utils/istDate');
+const { getISTDateString, getYesterdayISTDateString, isValidCalendarDateString } = require('../utils/istDate');
 const { isValidLatLng } = require('../utils/geo');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { computeRoadSnappedKm } = require('../services/osrmService');
@@ -231,6 +231,7 @@ router.post('/punch-out', authenticate, authorize('agent', 'guider'), async (req
     })
       .select('lat lng accuracy recordedAt')
       .sort({ recordedAt: 1 })
+      .limit(10000)
       .lean();
 
     const osrmResult = await computeRoadSnappedKm(shiftPoints, liveDistanceMeters);
@@ -336,17 +337,23 @@ router.get('/today', authenticate, async (req, res, next) => {
 router.get('/summaries', authenticate, async (req, res, next) => {
   try {
     const todayIST = getISTDateString();
-    const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : todayIST;
+    const yesterdayIST = getYesterdayISTDateString();
+    if (req.query.date !== undefined && req.query.date !== '') {
+      if (typeof req.query.date !== 'string' || !isValidCalendarDateString(req.query.date)) {
+        return res.status(400).json({ error: 'Invalid date parameter; expected YYYY-MM-DD' });
+      }
+    }
+    const date = isValidCalendarDateString(req.query.date) ? req.query.date : todayIST;
     const filter = { date };
 
     if (req.user.role === 'guider') {
       filter.guiderId = req.user._id;
     } else if (req.user.role === 'agent') {
       filter.agentId = req.user._id;
-    } else if (
-      typeof req.query.guiderId === 'string' &&
-      mongoose.Types.ObjectId.isValid(req.query.guiderId)
-    ) {
+    } else if (req.query.guiderId !== undefined && req.query.guiderId !== '') {
+      if (typeof req.query.guiderId !== 'string' || !mongoose.Types.ObjectId.isValid(req.query.guiderId)) {
+        return res.status(400).json({ error: 'Invalid guiderId filter' });
+      }
       filter.guiderId = req.query.guiderId;
     }
 
@@ -356,12 +363,12 @@ router.get('/summaries', authenticate, async (req, res, next) => {
       .sort({ 'punchIn.time': -1 })
       .lean();
 
-    // Merge live RAM telemetry for today's active shifts so reports aren't up to 30s behind
+    // Merge live RAM telemetry for active shifts (today or active overnight shift from yesterday)
     const merged = summaries.map((s) => {
-      if (date !== todayIST || s.punchOut?.time) return s;
+      if ((date !== todayIST && date !== yesterdayIST) || s.punchOut?.time) return s;
       const agId = s.agentId?._id ? s.agentId._id.toString() : String(s.agentId);
       const ram = telemetryEngine.activeAgents.get(agId);
-      if (!ram || ram.date !== todayIST) return s;
+      if (!ram || ram.date !== date) return s;
       return {
         ...s,
         liveDistanceMeters: Math.max(s.liveDistanceMeters || 0, Math.round(ram.liveDistanceMeters || 0)),

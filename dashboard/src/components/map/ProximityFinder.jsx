@@ -87,7 +87,9 @@ export default function ProximityFinderCard({
         </p>
       ) : (
         <div className="mt-3 space-y-2">
-          {nearestAgents.map((ag, index) => (
+          {nearestAgents
+            .filter((ag) => !ag.role || ag.role === 'agent')
+            .map((ag, index) => (
             <div
               key={ag.agentId}
               className="flex items-center justify-between rounded-xl border border-slate-200/80 bg-[#F6F8F6] px-2.5 py-2"

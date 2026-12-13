@@ -56,7 +56,7 @@ export function playWalkieChirp(kind = 'in') {
   }
 }
 
-export async function startWebVoiceRecording() {
+export async function startWebVoiceRecording({ onError } = {}) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error(
       'Microphone requires HTTPS or localhost. Open the dashboard via localhost or https://track.jgmindustries.in.'
@@ -79,6 +79,7 @@ export async function startWebVoiceRecording() {
   const mimeType = pickSupportedAudioMimeType();
   const chunks = [];
   const startedAt = Date.now();
+  let streamError = null;
 
   try {
     if (typeof MediaRecorder === 'undefined') {
@@ -90,6 +91,11 @@ export async function startWebVoiceRecording() {
         chunks.push(evt.data);
       }
     };
+    recorder.onerror = (evt) => {
+      streamError = evt?.error || new Error('Voice recording failed');
+      cleanupTracks();
+      if (typeof onError === 'function') onError(streamError);
+    };
     recorder.start(200);
   } catch (err) {
     cleanupTracks();
@@ -99,6 +105,11 @@ export async function startWebVoiceRecording() {
   return {
     stop() {
       return new Promise((resolve, reject) => {
+        if (streamError) {
+          cleanupTracks();
+          reject(streamError);
+          return;
+        }
         if (recorder.state === 'inactive') {
           cleanupTracks();
           resolve(null);

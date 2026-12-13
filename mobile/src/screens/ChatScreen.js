@@ -23,6 +23,7 @@ import { SlidingSegment, triggerSmoothLayout } from '../components/SmoothUI';
 import { apiRequest } from '../services/api';
 import { getMobileSocket } from '../services/socket';
 import {
+  cleanupVoiceTempFile,
   formatVoiceDuration,
   playMobileVoiceUrl,
   startMobileVoiceRecording,
@@ -69,6 +70,7 @@ function resolveRoutePeer(params, user, knownPeers, isGuider) {
 export default function ChatScreen({ route }) {
   const {
     user,
+    socketVersion,
     subscribeChatEvents,
     walkieAutoPlay,
     setWalkieAutoPlay,
@@ -331,7 +333,7 @@ export default function ChatScreen({ route }) {
     return () => {
       sock.io.off('reconnect', onReconnect);
     };
-  }, [loadMessages]);
+  }, [loadMessages, socketVersion]);
 
   useFocusEffect(
     useCallback(() => {
@@ -397,7 +399,9 @@ export default function ChatScreen({ route }) {
     if (!guiderId) return undefined;
     return subscribeChatEvents((msg) => {
       if (!msg) return;
-      const showBroadcastHere = !isGuider || activePeerRole === 'admin';
+      const showBroadcastHere =
+        (!isGuider && msg.senderId === guiderId) ||
+        (isGuider && activePeerRole === 'admin' && msg.senderId === guiderId);
       const belongsHere =
         msg.senderId === guiderId ||
         msg.recipientId === guiderId ||
@@ -408,6 +412,9 @@ export default function ChatScreen({ route }) {
           if (prev.some((m) => m._id === msg._id)) return prev;
           return [...prev, msg];
         });
+        if (isFocusedRef.current && msg.senderId === guiderId) {
+          apiRequest(`/api/messages/${guiderId}/read`, { method: 'PATCH' }).catch(() => {});
+        }
       }
     });
   }, [subscribeChatEvents, guiderId, user?.id, isGuider, activePeerRole]);
@@ -507,6 +514,7 @@ export default function ChatScreen({ route }) {
     setSendingVoice(true);
     setVoiceError('');
 
+    let recordedUriToClean = null;
     try {
       const recorded = await rec.stop();
       if (!recorded?.uri) {
@@ -515,6 +523,7 @@ export default function ChatScreen({ route }) {
         }
         return;
       }
+      recordedUriToClean = recorded.uri;
 
       const res = await uploadMobileVoiceMessage({
         uri: recorded.uri,
@@ -533,6 +542,9 @@ export default function ChatScreen({ route }) {
         setVoiceError(err.message || 'Failed to upload voice note');
       }
     } finally {
+      if (recordedUriToClean) {
+        cleanupVoiceTempFile(recordedUriToClean);
+      }
       isSendingVoiceRef.current = false;
       if (isMountedRef.current) {
         setSendingVoice(false);

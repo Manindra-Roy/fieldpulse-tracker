@@ -10,11 +10,10 @@ const router = express.Router();
 let turfValidators = null;
 function getTurfValidators() {
   if (!turfValidators) {
-    const areaMod = require('@turf/area');
-    const kinksMod = require('@turf/kinks');
+    const turf = require('@turf/turf');
     turfValidators = {
-      area: areaMod.area || areaMod.default,
-      kinks: kinksMod.kinks || kinksMod.default,
+      area: turf.area,
+      kinks: turf.kinks,
     };
   }
   return turfValidators;
@@ -71,7 +70,7 @@ function sanitizeHexColor(color, fallback = '#2563eb') {
 
 const isObjectIdString = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
 
-async function filterAuthorizedAgentIds(reqUser, assignedAgentIds) {
+async function filterAuthorizedAgentIds(ownerUser, assignedAgentIds) {
   if (!Array.isArray(assignedAgentIds) || assignedAgentIds.length === 0) {
     return { valid: true, ids: [] };
   }
@@ -85,20 +84,23 @@ async function filterAuthorizedAgentIds(reqUser, assignedAgentIds) {
   if (uniqueIds.length === 0) {
     return { valid: true, ids: [] };
   }
-  if (reqUser.role === 'admin') {
+  if (ownerUser.role === 'admin') {
     const validUsers = await User.find({
       _id: { $in: uniqueIds },
-      role: { $in: ['agent', 'guider'] },
+      role: 'agent',
       isActive: true,
     })
       .select('_id')
       .lean();
+    if (validUsers.length !== uniqueIds.length) {
+      return { valid: false, error: 'Geofences can only target active Field Agents' };
+    }
     return { valid: true, ids: validUsers.map((u) => u._id) };
   }
   const teamAgents = await User.find({
     _id: { $in: uniqueIds },
     role: 'agent',
-    guiderId: reqUser._id,
+    guiderId: ownerUser._id,
     isActive: true,
   })
     .select('_id')
@@ -125,29 +127,11 @@ function scopeGeofenceForViewer(fence, role, allowedAgentIdSet = null) {
   return fence;
 }
 
-async function emitScopedGeofenceUpdate(io, action, populatedFence, ownerRole, ownerGuiderIdStr) {
-  if (!io || !populatedFence) return;
-  io.to('admins').emit('guider:geofence_updated', { action, geofence: populatedFence });
-
-  if (ownerRole !== 'admin') {
-    io.to(`guider_${ownerGuiderIdStr}`).emit('guider:geofence_updated', {
-      action,
-      geofence: populatedFence,
-    });
-    return;
-  }
-
-  const assigned = Array.isArray(populatedFence.assignedAgentIds)
-    ? populatedFence.assignedAgentIds
-    : [];
-  if (assigned.length === 0) {
-    // Org-wide admin geofence (no specific agent list to leak)
-    io.to('all_guiders').emit('guider:geofence_updated', { action, geofence: populatedFence });
-    return;
-  }
-
-  // Targeted admin geofence: emit only to affected guiders with team-scoped assignedAgentIds
-  const assignedIds = assigned.map((a) => (a && typeof a === 'object' ? a._id : a)).filter(Boolean);
+async function resolveTargetedGuiderIds(assignedList) {
+  const assignedIds = (assignedList || [])
+    .map((a) => (a && typeof a === 'object' ? a._id : a))
+    .filter(Boolean);
+  if (assignedIds.length === 0) return new Map();
   const targetUsers = await User.find({ _id: { $in: assignedIds } })
     .select('_id role guiderId')
     .lean();
@@ -158,11 +142,61 @@ async function emitScopedGeofenceUpdate(io, action, populatedFence, ownerRole, o
     if (!byGuider.has(gId)) byGuider.set(gId, new Set());
     byGuider.get(gId).add(u._id.toString());
   }
+  return byGuider;
+}
+
+async function emitScopedGeofenceUpdate(
+  io,
+  action,
+  populatedFence,
+  ownerRole,
+  ownerGuiderIdStr,
+  previousGuiderIds = new Set()
+) {
+  if (!io || !populatedFence) return;
+  io.to('admins').emit('guider:geofence_updated', { action, geofence: populatedFence });
+
+  const isOrgWide =
+    populatedFence.scope === 'org' ||
+    (!populatedFence.scope &&
+      ownerRole === 'admin' &&
+      (!Array.isArray(populatedFence.assignedAgentIds) || populatedFence.assignedAgentIds.length === 0));
+
+  if (isOrgWide) {
+    io.to('all_guiders').emit('guider:geofence_updated', { action, geofence: populatedFence });
+    return;
+  }
+
+  const assigned = Array.isArray(populatedFence.assignedAgentIds)
+    ? populatedFence.assignedAgentIds
+    : [];
+
+  if (ownerRole !== 'admin') {
+    io.to(`guider_${ownerGuiderIdStr}`).emit('guider:geofence_updated', {
+      action,
+      geofence: populatedFence,
+    });
+    if (assigned.length === 0) {
+      return;
+    }
+  }
+
+  const byGuider = await resolveTargetedGuiderIds(assigned);
   for (const [gId, allowedSet] of byGuider.entries()) {
+    if (ownerRole !== 'admin' && gId === ownerGuiderIdStr) continue;
     io.to(`guider_${gId}`).emit('guider:geofence_updated', {
       action,
       geofence: scopeGeofenceForViewer(populatedFence, 'guider', allowedSet),
     });
+  }
+
+  for (const oldGuiderId of previousGuiderIds) {
+    if (!byGuider.has(oldGuiderId) && (ownerRole === 'admin' || oldGuiderId !== ownerGuiderIdStr)) {
+      io.to(`guider_${oldGuiderId}`).emit('guider:geofence_updated', {
+        action: 'deleted',
+        geofenceId: populatedFence._id.toString(),
+      });
+    }
   }
 }
 
@@ -176,7 +210,12 @@ router.get('/', authenticate, authorize('admin', 'guider', 'agent'), async (req,
       const adminIds = adminDocs.map((a) => a._id);
       const orClauses = [{ assignedAgentIds: req.user._id }];
       if (adminIds.length > 0) {
-        orClauses.push({ guiderId: { $in: adminIds }, assignedAgentIds: { $size: 0 } });
+        orClauses.push({ scope: 'org' });
+        orClauses.push({
+          scope: { $exists: false },
+          guiderId: { $in: adminIds },
+          assignedAgentIds: { $size: 0 },
+        });
       }
       if (req.user.role === 'guider' && req.query.mine !== 'true') {
         orClauses.push({ guiderId: req.user._id });
@@ -190,10 +229,17 @@ router.get('/', authenticate, authorize('admin', 'guider', 'agent'), async (req,
       } else if (req.user.role === 'guider') {
         guiderAllowedIds = new Set([req.user.id]);
       } else if (req.user.role === 'agent' && req.user.guiderId) {
-        orClauses.push({ guiderId: req.user.guiderId, assignedAgentIds: { $size: 0 } });
+        orClauses.push({
+          guiderId: req.user.guiderId,
+          assignedAgentIds: { $size: 0 },
+          scope: { $ne: 'org' },
+        });
       }
       filter.$or = orClauses;
-    } else if (isObjectIdString(req.query.guiderId)) {
+    } else if (req.query.guiderId !== undefined && req.query.guiderId !== '') {
+      if (!isObjectIdString(req.query.guiderId)) {
+        return res.status(400).json({ error: 'Invalid guiderId filter' });
+      }
       filter.guiderId = req.query.guiderId.trim();
     }
 
@@ -217,18 +263,16 @@ router.get('/', authenticate, authorize('admin', 'guider', 'agent'), async (req,
 router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, next) => {
   try {
     const { name, description, assignedAgentIds, color, geometry, guiderId } = req.body || {};
-    if (!name || !String(name).trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'Geofence name is required' });
+    }
+    if (description !== undefined && description !== null && typeof description !== 'string') {
+      return res.status(400).json({ error: 'Description must be a string' });
     }
 
     const validGeometry = normalizePolygonGeometry(geometry);
     if (!validGeometry) {
       return res.status(400).json({ error: 'Valid, non-self-intersecting GeoJSON Polygon geometry is required' });
-    }
-
-    const agentCheck = await filterAuthorizedAgentIds(req.user, assignedAgentIds);
-    if (!agentCheck.valid) {
-      return res.status(403).json({ error: agentCheck.error });
     }
 
     let ownerGuiderId = req.user._id;
@@ -245,10 +289,22 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
       ownerRole = owner.role;
     }
 
+    const agentCheck = await filterAuthorizedAgentIds(
+      { _id: ownerGuiderId, role: ownerRole },
+      assignedAgentIds
+    );
+    if (!agentCheck.valid) {
+      return res.status(403).json({ error: agentCheck.error });
+    }
+
+    const scope =
+      agentCheck.ids.length > 0 ? 'targeted' : ownerRole === 'admin' ? 'org' : 'team';
+
     const geofence = await Geofence.create({
-      name: String(name).trim(),
-      description: description ? String(description).trim() : '',
+      name: name.trim(),
+      description: typeof description === 'string' ? description.trim() : '',
       guiderId: ownerGuiderId,
+      scope,
       assignedAgentIds: agentCheck.ids,
       color: sanitizeHexColor(color),
       geometry: validGeometry,
@@ -285,19 +341,38 @@ router.put('/:id', authenticate, authorize('admin', 'guider'), async (req, res, 
       return res.status(403).json({ error: 'Cannot edit geofences belonging to another guider' });
     }
 
+    const prevTargetedMap = await resolveTargetedGuiderIds(existing.assignedAgentIds);
+    const ownerDoc = await User.findById(existing.guiderId).select('role').lean();
+    const ownerRole = ownerDoc?.role || 'guider';
+
     const { name, description, assignedAgentIds, color, geometry } = req.body || {};
-    if (name !== undefined && name !== null && String(name).trim()) {
-      existing.name = String(name).trim();
+    if (name !== undefined) {
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Geofence name cannot be empty' });
+      }
+      existing.name = name.trim();
     }
     if (description !== undefined && description !== null) {
-      existing.description = String(description).trim();
+      if (typeof description !== 'string') {
+        return res.status(400).json({ error: 'Description must be a string' });
+      }
+      existing.description = description.trim();
     }
     if (Array.isArray(assignedAgentIds)) {
-      const agentCheck = await filterAuthorizedAgentIds(req.user, assignedAgentIds);
+      const ownerForFilter =
+        req.user.role === 'guider'
+          ? req.user
+          : { _id: existing.guiderId, role: ownerRole };
+      const agentCheck = await filterAuthorizedAgentIds(ownerForFilter, assignedAgentIds);
       if (!agentCheck.valid) {
         return res.status(403).json({ error: agentCheck.error });
       }
       existing.assignedAgentIds = agentCheck.ids;
+    }
+    if (existing.assignedAgentIds.length > 0) {
+      existing.scope = 'targeted';
+    } else if (!existing.scope || existing.scope === 'targeted') {
+      existing.scope = ownerRole === 'admin' ? 'org' : 'team';
     }
     if (color !== undefined && color !== null) existing.color = sanitizeHexColor(color, existing.color);
     if (geometry !== undefined) {
@@ -321,8 +396,9 @@ router.put('/:id', authenticate, authorize('admin', 'guider'), async (req, res, 
       io,
       'updated',
       populated,
-      populated?.guiderId?.role || 'guider',
-      existing.guiderId.toString()
+      ownerRole,
+      existing.guiderId.toString(),
+      new Set(prevTargetedMap.keys())
     );
 
     return res.json({ geofence: populated });
@@ -353,10 +429,19 @@ router.delete('/:id', authenticate, authorize('admin', 'guider'), async (req, re
     if (io) {
       const eventPayload = { action: 'deleted', geofenceId: req.params.id };
       io.to('admins').emit('guider:geofence_updated', eventPayload);
-      if (ownerDoc?.role === 'admin') {
+      const isOrgWide =
+        existing.scope === 'org' ||
+        (!existing.scope && ownerDoc?.role === 'admin' && existing.assignedAgentIds.length === 0);
+      if (isOrgWide) {
         io.to('all_guiders').emit('guider:geofence_updated', eventPayload);
       } else {
         io.to(`guider_${existing.guiderId.toString()}`).emit('guider:geofence_updated', eventPayload);
+        const targeted = await resolveTargetedGuiderIds(existing.assignedAgentIds);
+        for (const gId of targeted.keys()) {
+          if (gId !== existing.guiderId.toString()) {
+            io.to(`guider_${gId}`).emit('guider:geofence_updated', eventPayload);
+          }
+        }
       }
     }
 

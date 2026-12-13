@@ -32,17 +32,19 @@ const dispatchedPinSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      maxlength: 160,
+      maxlength: 200,
     },
     address: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 500,
     },
     notes: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 1000,
     },
     priority: {
       type: String,
@@ -95,31 +97,37 @@ const dispatchedPinSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+      maxlength: 120,
     },
     leadPhone: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 30,
     },
     category: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 100,
     },
     outcome: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 120,
     },
     materialsGiven: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 500,
     },
     remarks: {
       type: String,
       trim: true,
       default: '',
+      maxlength: 1000,
     },
   },
   {
@@ -129,6 +137,7 @@ const dispatchedPinSchema = new mongoose.Schema(
 );
 
 dispatchedPinSchema.index({ agentId: 1, status: 1, createdAt: -1 });
+dispatchedPinSchema.index({ agentId: 1, date: 1, createdAt: -1 });
 dispatchedPinSchema.index({ guiderId: 1, date: 1, createdAt: -1 });
 
 module.exports = mongoose.model('DispatchedPin', dispatchedPinSchema);

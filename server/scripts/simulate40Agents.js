@@ -6,7 +6,8 @@
  *   node scripts/simulate40Agents.js
  *   SIM_API_URL=http://localhost:4000 SIM_TICKS=30 node scripts/simulate40Agents.js --punch-out
  */
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
@@ -141,37 +142,45 @@ function advancePosition(agent, dtSec) {
 }
 
 async function runSimulation() {
+  if (process.env.NODE_ENV === 'production' && !process.argv.includes('--allow-production-sim')) {
+    throw new Error(
+      'Refusing to run 40-agent simulator in production. Pass --allow-production-sim only on an isolated staging DB.'
+    );
+  }
   console.log(`\n[Simulator] Preparing ${AGENT_COUNT} simulated field agents for ${API_URL}...`);
   const agents = await ensureSimulatedUsers();
 
   // Verify server health first
   const health = await httpJson('/health');
-  console.log(`[Simulator] Server healthy: ${JSON.stringify(health.data.telemetry)}`);
+  console.log(`[Simulator] Server healthy: status=${health.data.status}`);
 
-  // Login & Punch-In all 40 agents concurrently
+  // Login & Punch-In simulated agents (batched slightly to respect loginLimiter on single IP)
   console.log(`[Simulator] Logging in and punching in ${agents.length} agents...`);
-  await Promise.all(
-    agents.map(async (ag) => {
-      const loginRes = await httpJson('/api/auth/login', {
-        method: 'POST',
-        body: { email: ag.email, password: PASSWORD },
-      });
-      ag.token = loginRes.data.token;
+  for (let i = 0; i < agents.length; i += 10) {
+    const chunk = agents.slice(i, i + 10);
+    await Promise.all(
+      chunk.map(async (ag) => {
+        const loginRes = await httpJson('/api/auth/login', {
+          method: 'POST',
+          body: { email: ag.email, password: PASSWORD, client: 'mobile' },
+        });
+        ag.token = loginRes.data.token;
 
-      await httpJson('/api/attendance/punch-in', {
-        method: 'POST',
-        token: ag.token,
-        body: {
-          lat: ag.lat,
-          lng: ag.lng,
-          accuracy: 10,
-          battery: ag.battery,
-          address: 'Simulated NCR Field Start',
-        },
-      });
-      ag.lastSentTs = Date.now();
-    })
-  );
+        await httpJson('/api/attendance/punch-in', {
+          method: 'POST',
+          token: ag.token,
+          body: {
+            lat: ag.lat,
+            lng: ag.lng,
+            accuracy: 10,
+            battery: ag.battery,
+            address: 'Simulated NCR Field Start',
+          },
+        });
+        ag.lastSentTs = Date.now();
+      })
+    );
+  }
 
   console.log(
     `[Simulator] All ${agents.length} agents punched in! Starting telemetry loop (${
@@ -272,7 +281,7 @@ async function runSimulation() {
   }
 
   const finalHealth = await httpJson('/health');
-  console.log('\n[Simulator] Final Server Telemetry State:', finalHealth.data.telemetry);
+  console.log('\n[Simulator] Final Server Health:', finalHealth.data);
   console.log('[Simulator] Done.\n');
 }
 

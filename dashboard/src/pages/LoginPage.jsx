@@ -9,7 +9,6 @@ import {
   Lock,
   Mail,
   MapPin,
-  Phone,
   Radio,
   ShieldCheck,
   Smartphone,
@@ -361,13 +360,6 @@ export default function LoginPage() {
                   Change
                 </button>
               </div>
-
-              {otpMeta?.userName && (
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Welcome back, {otpMeta.userName}
-                </div>
-              )}
 
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-700">

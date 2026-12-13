@@ -43,8 +43,6 @@ function buildIceServers() {
   const iceServers = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
   ];
 
   const rawTurnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '').trim();
@@ -147,7 +145,10 @@ async function canJoinRoom(actor, roomId) {
     }
 
     if (actor.role === 'agent' && actor.guiderId === guiderId) {
-      const guiderName = (await resolveGuiderName(guiderId)) || 'Team';
+      const guiderName = await resolveGuiderName(guiderId);
+      if (!guiderName) {
+        return { ok: false, error: 'Your assigned team channel is currently unavailable' };
+      }
       return {
         ok: true,
         roomId,
@@ -256,15 +257,23 @@ function joinRoom(socketId, actor, roomId, { muted = false, deafened = false } =
 
   const previous = existingRoomId && existingRoomId !== roomId ? leaveRoom(socketId) : null;
 
-  // Evict duplicate sessions of the same user in the same voice room to avoid feedback echo
-  const evictedSocketIds = [];
-  for (const [existingSocketId, existingParticipant] of targetMap.entries()) {
-    if (existingParticipant.userId === actor.id && existingSocketId !== socketId) {
-      targetMap.delete(existingSocketId);
-      socketToRoom.delete(existingSocketId);
-      evictedSocketIds.push(existingSocketId);
+  // Evict duplicate sessions of the same user across ALL voice rooms to prevent multi-room/echo sessions
+  const evictedSessions = [];
+  for (const [rId, rMap] of rooms.entries()) {
+    for (const [existingSocketId, existingParticipant] of rMap.entries()) {
+      if (existingParticipant.userId === actor.id && existingSocketId !== socketId) {
+        rMap.delete(existingSocketId);
+        socketToRoom.delete(existingSocketId);
+        evictedSessions.push({ socketId: existingSocketId, roomId: rId });
+      }
+    }
+    if (rMap.size === 0 && rId !== roomId) {
+      rooms.delete(rId);
     }
   }
+  const evictedSocketIds = evictedSessions
+    .filter((e) => e.roomId === roomId)
+    .map((e) => e.socketId);
 
   const alreadyInTarget = existingRoomId === roomId && targetMap.has(socketId);
   const prevParticipant = alreadyInTarget ? targetMap.get(socketId) : null;
@@ -290,6 +299,7 @@ function joinRoom(socketId, actor, roomId, { muted = false, deafened = false } =
     participants: getRoomParticipants(roomId),
     previous,
     evictedSocketIds,
+    evictedSessions,
     rejoinedSameRoom: alreadyInTarget,
   };
 }

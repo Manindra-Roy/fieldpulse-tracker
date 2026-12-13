@@ -48,6 +48,7 @@ export async function apiRequest(path, options = {}) {
       res.status === 401 &&
       onUnauthorizedCallback &&
       !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/otp/') &&
       !path.startsWith('/api/auth/change-password')
     ) {
       onUnauthorizedCallback();
@@ -96,5 +97,5 @@ export async function downloadReport({ format = 'xlsx', startDate, endDate, guid
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+  setTimeout(() => window.URL.revokeObjectURL(url), 15000);
 }

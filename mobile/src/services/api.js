@@ -3,9 +3,18 @@ import { getApiBaseUrl } from '../config/env';
 
 const TOKEN_KEY = 'jgm_agent_jwt';
 let unauthorizedHandler = null;
+let unauthorizedPausedUntil = 0;
 
 export function setMobileUnauthorizedHandler(fn) {
   unauthorizedHandler = typeof fn === 'function' ? fn : null;
+}
+
+export function pauseUnauthorizedHandler(ms = 5000) {
+  unauthorizedPausedUntil = Date.now() + Math.max(0, Number(ms) || 0);
+}
+
+export function resumeUnauthorizedHandler() {
+  unauthorizedPausedUntil = 0;
 }
 
 export async function saveToken(token) {
@@ -19,9 +28,14 @@ export async function saveToken(token) {
 export async function getToken() {
   try {
     return await SecureStore.getItemAsync(TOKEN_KEY);
-  } catch {
-    // Recover from Android Keystore / backup restore AEAD decryption corruption
-    await SecureStore.deleteItemAsync(TOKEN_KEY).catch(() => {});
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    // Only wipe stored JWT on permanent Keystore/AEAD corruption, never on transient lock-screen/Binder errors
+    if (/AEAD|BadPadding|KeyStore.*corrupt|decryption failed|InvalidKey/i.test(msg)) {
+      await SecureStore.deleteItemAsync(TOKEN_KEY).catch(() => {});
+    } else {
+      console.warn('[Auth] Transient SecureStore read failure:', msg);
+    }
     return null;
   }
 }
@@ -83,6 +97,7 @@ export async function apiRequest(path, options = {}) {
     if (
       response.status === 401 &&
       unauthorizedHandler &&
+      Date.now() >= unauthorizedPausedUntil &&
       !path.startsWith('/api/auth/login') &&
       !path.startsWith('/api/auth/otp/') &&
       !path.startsWith('/api/auth/change-password') &&

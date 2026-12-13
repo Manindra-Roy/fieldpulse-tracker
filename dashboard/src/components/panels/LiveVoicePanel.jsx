@@ -85,8 +85,10 @@ export default function LiveVoicePanel({
       }
     };
     const handleKeyUp = (e) => {
-      if (e.code === 'Space' && !isEditable(e.target)) {
-        e.preventDefault();
+      if (e.code === 'Space') {
+        if (!isEditable(e.target)) {
+          e.preventDefault();
+        }
         onSetPttActive(false);
       }
     };
@@ -138,18 +140,29 @@ export default function LiveVoicePanel({
         </button>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {voiceState.autoplayBlocked && (
+            <button
+              type="button"
+              onClick={onResumeAudio}
+              className="rounded-xl border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+              title="Browser paused remote voice audio"
+            >
+              Enable Audio
+            </button>
+          )}
           <div className="h-6 w-px bg-slate-200" />
 
           {voiceState.pttMode ? (
             <button
               type="button"
-              onMouseDown={() => onSetPttActive(true)}
-              onMouseUp={() => onSetPttActive(false)}
-              onMouseLeave={() => onSetPttActive(false)}
-              onTouchStart={() => onSetPttActive(true)}
-              onTouchEnd={() => onSetPttActive(false)}
-              onTouchCancel={() => onSetPttActive(false)}
-              className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition select-none ${
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+                onSetPttActive(true);
+              }}
+              onPointerUp={() => onSetPttActive(false)}
+              onPointerCancel={() => onSetPttActive(false)}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`inline-flex touch-none items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition select-none ${
                 voiceState.pttActive
                   ? 'bg-[#16A34A] text-white shadow-md shadow-emerald-600/25'
                   : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -444,13 +457,14 @@ export default function LiveVoicePanel({
             {voiceState.pttMode && (
               <button
                 type="button"
-                onMouseDown={() => onSetPttActive(true)}
-                onMouseUp={() => onSetPttActive(false)}
-                onMouseLeave={() => onSetPttActive(false)}
-                onTouchStart={() => onSetPttActive(true)}
-                onTouchEnd={() => onSetPttActive(false)}
-                onTouchCancel={() => onSetPttActive(false)}
-                className={`mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl py-3 text-xs font-extrabold uppercase tracking-wide transition select-none ${
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                  onSetPttActive(true);
+                }}
+                onPointerUp={() => onSetPttActive(false)}
+                onPointerCancel={() => onSetPttActive(false)}
+                onContextMenu={(e) => e.preventDefault()}
+                className={`mt-2.5 flex w-full touch-none items-center justify-center gap-2 rounded-xl py-3 text-xs font-extrabold uppercase tracking-wide transition select-none ${
                   voiceState.pttActive
                     ? 'bg-[#16A34A] text-white shadow-lg shadow-emerald-600/25'
                     : 'border border-orange-200 bg-orange-50 text-[#C2571A] hover:bg-orange-100'

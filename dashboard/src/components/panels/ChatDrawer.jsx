@@ -158,7 +158,6 @@ export default function ChatDrawer({
   peerAgent,
   currentUser,
   socketConnected = true,
-  incomingMessage,
   peerIsTalking,
   walkieAutoPlay,
   onToggleAutoPlay,
@@ -240,6 +239,7 @@ export default function ChatDrawer({
 
   useEffect(() => {
     sessionTokenRef.current += 1;
+    setText('');
     return () => {
       sessionTokenRef.current += 1;
       if (timerRef.current) clearInterval(timerRef.current);
@@ -390,6 +390,7 @@ export default function ChatDrawer({
     const targetPeerId = peerAgent.agentId;
     setSending(true);
     setVoiceError('');
+    setText('');
     try {
       const data = await apiRequest('/api/messages', {
         method: 'POST',
@@ -400,10 +401,10 @@ export default function ChatDrawer({
           if (prev.some((m) => m._id === data.message._id)) return prev;
           return [...prev, data.message];
         });
-        setText('');
       }
     } catch (err) {
       if (sessionTokenRef.current === startToken) {
+        setText(trimmed);
         setVoiceError(err.message || 'Failed to send message');
       }
     } finally {

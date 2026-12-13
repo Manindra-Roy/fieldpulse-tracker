@@ -40,4 +40,22 @@ router.patch('/', authenticate, authorize('admin'), async (req, res, next) => {
   }
 });
 
+// POST /api/settings/broadcast-update (Admin-only live app update prompt to connected Android agents)
+router.post('/broadcast-update', authenticate, authorize('admin'), (req, res, next) => {
+  try {
+    const buildPayload = req.app.get('buildAppVersionPayload');
+    const version = typeof buildPayload === 'function' ? buildPayload() : null;
+    if (!version) {
+      return res.status(503).json({ error: 'App version metadata builder unavailable' });
+    }
+    const io = req.app.get('io');
+    if (io) {
+      io.to('all_agents').emit('app:update_available', version);
+    }
+    return res.json({ notified: true, version });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 module.exports = router;

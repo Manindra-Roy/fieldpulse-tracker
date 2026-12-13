@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS = Object.freeze({
 const CACHE_TTL_MS = 60 * 1000;
 let cachedSettings = null;
 let cacheExpiresAt = 0;
+let settingsVersion = 0;
 
 function formatSettings(doc) {
   if (!doc) {
@@ -22,17 +23,26 @@ function formatSettings(doc) {
 async function getAppSettings({ bypassCache = false } = {}) {
   const now = Date.now();
   if (!bypassCache && cachedSettings && now < cacheExpiresAt) {
-    return cachedSettings;
+    return { ...cachedSettings };
   }
 
+  const readVersion = settingsVersion;
   try {
     const doc = await AppSetting.findOne({ key: 'global' }).lean();
-    cachedSettings = formatSettings(doc);
-    cacheExpiresAt = now + CACHE_TTL_MS;
-    return cachedSettings;
+    const formatted = formatSettings(doc);
+    // Do not overwrite cache if updateAppSettings() ran concurrently while this read was in flight
+    if (readVersion === settingsVersion) {
+      cachedSettings = formatted;
+      cacheExpiresAt = Date.now() + CACHE_TTL_MS;
+    }
+    return { ...(cachedSettings || formatted) };
   } catch (err) {
-    console.warn('[AppSettings] Falling back to defaults:', err.message);
-    return cachedSettings || { ...DEFAULT_SETTINGS };
+    console.warn('[AppSettings] Falling back to cached/default settings:', err.message);
+    if (cachedSettings) {
+      return { ...cachedSettings };
+    }
+    cacheExpiresAt = 0;
+    return { ...DEFAULT_SETTINGS };
   }
 }
 
@@ -58,12 +68,14 @@ async function updateAppSettings(patch = {}, updatedBy = null) {
     }
   ).lean();
 
+  settingsVersion += 1;
   cachedSettings = formatSettings(doc);
   cacheExpiresAt = Date.now() + CACHE_TTL_MS;
-  return cachedSettings;
+  return { ...cachedSettings };
 }
 
 function clearAppSettingsCache() {
+  settingsVersion += 1;
   cachedSettings = null;
   cacheExpiresAt = 0;
 }

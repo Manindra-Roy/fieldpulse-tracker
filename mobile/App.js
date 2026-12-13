@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, Easing, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { StatusBar } from 'expo-status-bar';
 import * as Font from 'expo-font';
 import * as Notifications from 'expo-notifications';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -138,7 +137,7 @@ function RootNavigator({ fontsReady }) {
     const contentData = response?.notification?.request?.content?.data || {};
     const data = { ...remoteData, ...contentData };
     if (data.type === 'PIN_DISPATCHED' || data.type === 'PIN_CANCELLED' || data.pinId) {
-      navigationRef.navigate('Pins');
+      navigationRef.navigate('Pins', { screen: 'PinsList' });
     } else if (
       data.type === 'CHAT_MESSAGE' ||
       data.type === 'VOICE_MESSAGE' ||

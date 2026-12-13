@@ -42,7 +42,7 @@ if (releaseSigningPropsFile.exists()) {
 
     contents = contents.replace(
       /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig signingConfigs\.debug/,
-      `$1if (releaseSigningPropsFile.exists()) {\n                signingConfig signingConfigs.release\n            }`
+      `$1if (releaseSigningPropsFile.exists()) {\n                signingConfig signingConfigs.release\n            } else if (gradle.startParameter.taskNames.any { it.toLowerCase().contains("release") }) {\n                throw new GradleException("Missing mobile/release-signing.properties for local release build")\n            }`
     );
 
     modConfig.modResults.contents = contents;

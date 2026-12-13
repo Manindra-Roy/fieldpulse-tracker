@@ -35,6 +35,7 @@ import {
 import { getQueuedLocationCount } from '../services/offlineQueue';
 import { getOemBatteryProfile } from '../services/batteryOptimization';
 import BatteryWarningModal from '../components/BatteryWarningModal';
+import LocationDisclosureModal from '../components/LocationDisclosureModal';
 import SlideToShift from '../components/SlideToShift';
 import { PulsingDot, ScalePressable } from '../components/SmoothUI';
 import { formatTimeIST, getTodayIST } from '../utils/formatters';
@@ -276,6 +277,8 @@ export default function HomeScreen({ navigation }) {
   const [actionLoading, setActionLoading] = useState(false);
   const [syncingQueue, setSyncingQueue] = useState(false);
   const [batteryModalVisible, setBatteryModalVisible] = useState(false);
+  const [locationDisclosureVisible, setLocationDisclosureVisible] = useState(false);
+  const locationDisclosureResolverRef = useRef(null);
   const [slidingShift, setSlidingShift] = useState(false);
   const [sliderResetNonce, setSliderResetNonce] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -302,10 +305,11 @@ export default function HomeScreen({ navigation }) {
     refreshInFlightRef.current = true;
     lastRefreshTsRef.current = now;
     try {
+      const todayIST = getTodayIST();
       const [data, isTracking, pinsRes] = await Promise.all([
         apiRequest('/api/attendance/today'),
         isBackgroundTrackingActive(),
-        apiRequest('/api/pins?mine=true').catch(() => ({ pins: [] })),
+        apiRequest(`/api/pins?mine=true&date=${todayIST}`).catch(() => ({ pins: [] })),
       ]);
       if (reqSeq !== refreshSeqRef.current) return null;
       setTodayData(data);
@@ -421,11 +425,34 @@ export default function HomeScreen({ navigation }) {
     };
   }
 
+  function promptBackgroundLocationDisclosure() {
+    return new Promise((resolve) => {
+      locationDisclosureResolverRef.current = resolve;
+      setLocationDisclosureVisible(true);
+    });
+  }
+
+  function resolveBackgroundLocationDisclosure(accepted) {
+    setLocationDisclosureVisible(false);
+    const resolver = locationDisclosureResolverRef.current;
+    locationDisclosureResolverRef.current = null;
+    if (resolver) resolver(Boolean(accepted));
+  }
+
   async function handlePunchIn() {
+    if (punchingInRef.current || punchingOutRef.current) return;
     punchingInRef.current = true;
     setActionLoading(true);
     let punchedInOnServer = false;
     try {
+      const hasBg = await hasBackgroundLocationPermission();
+      if (!hasBg) {
+        const accepted = await promptBackgroundLocationDisclosure();
+        if (!accepted) {
+          setSliderResetNonce((n) => n + 1);
+          return;
+        }
+      }
       await requestLocationPermissions();
       const gps = await captureCurrentGpsAndBattery();
       await apiRequest('/api/attendance/punch-in', {
@@ -457,6 +484,7 @@ export default function HomeScreen({ navigation }) {
   }
 
   async function handlePunchOut() {
+    if (punchingOutRef.current || punchingInRef.current) return;
     Alert.alert(
       'End Shift & Punch Out',
       'This stops live GPS tracking and calculates your final road-snapped mileage.',
@@ -470,6 +498,7 @@ export default function HomeScreen({ navigation }) {
           text: 'Punch Out',
           style: 'destructive',
           onPress: async () => {
+            if (punchingOutRef.current) return;
             punchingOutRef.current = true;
             setActionLoading(true);
             let stoppedTracking = false;
@@ -484,6 +513,14 @@ export default function HomeScreen({ navigation }) {
                 timeoutMs: 45000,
                 body: gps,
               });
+              if (res?.summary) {
+                setTodayData((prev) => ({
+                  ...(prev || {}),
+                  punchedIn: false,
+                  completedShift: true,
+                  summary: res.summary,
+                }));
+              }
               punchingOutRef.current = false;
               await refreshState({ force: true });
               Alert.alert(
@@ -1038,6 +1075,11 @@ export default function HomeScreen({ navigation }) {
             setBatteryModalVisible(false);
             SecureStore.setItemAsync(BATTERY_ACK_KEY, '1').catch(() => {});
           }}
+        />
+        <LocationDisclosureModal
+          visible={locationDisclosureVisible}
+          onAccept={() => resolveBackgroundLocationDisclosure(true)}
+          onDecline={() => resolveBackgroundLocationDisclosure(false)}
         />
       </ScrollView>
     </View>

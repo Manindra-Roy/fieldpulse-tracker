@@ -18,7 +18,9 @@ export default function RoutePlaybackPanel({
   const [playing, setPlaying] = useState(false);
   const [speedMultiplier, setSpeedMultiplier] = useState(2);
 
-  const points = playbackData?.points || [];
+  const points = (playbackData?.points || []).filter(
+    (p) => Number.isFinite(p?.lat) && Number.isFinite(p?.lng)
+  );
   const activePoint = points[currentIndex] || null;
 
   useEffect(() => {
@@ -225,7 +227,11 @@ export default function RoutePlaybackPanel({
                     ? `${activePoint.battery}%`
                     : '—'}
                 </strong>{' '}
-                • GPS ±{activePoint.accuracy ? Math.round(activePoint.accuracy) : '—'}m
+                • GPS ±
+                {activePoint.accuracy !== null && activePoint.accuracy !== undefined
+                  ? Math.round(activePoint.accuracy)
+                  : '—'}
+                m
               </span>
             </div>
           )}

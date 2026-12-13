@@ -105,7 +105,11 @@ export default function SlideToShift({
 
         if (clamped >= limit * 0.8 && !hapticFiredRef.current) {
           hapticFiredRef.current = true;
-          Vibration.vibrate(14);
+          try {
+            Vibration.vibrate(14);
+          } catch {
+            // ignore vibration permission/device errors
+          }
         } else if (clamped < limit * 0.72 && hapticFiredRef.current) {
           hapticFiredRef.current = false;
         }
@@ -121,7 +125,11 @@ export default function SlideToShift({
 
         const limit = maxSlideRef.current;
         if (g.dx >= limit * 0.78) {
-          Vibration.vibrate(24);
+          try {
+            Vibration.vibrate(24);
+          } catch {
+            // ignore
+          }
           Animated.spring(dragX, {
             toValue: limit,
             tension: 120,
@@ -132,7 +140,11 @@ export default function SlideToShift({
           });
         } else if (Math.abs(g.dx) < 8) {
           // Friendly bounce nudge when tapped instead of slid
-          Vibration.vibrate(8);
+          try {
+            Vibration.vibrate(8);
+          } catch {
+            // ignore
+          }
           Animated.sequence([
             Animated.timing(dragX, {
               toValue: 16,

@@ -15,19 +15,23 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAuth } from '../context/AuthContext';
+import { useLiveVoice } from '../context/LiveVoiceContext';
 import { apiRequest } from '../services/api';
+import { getApiBaseUrl } from '../config/env';
 import { getTodayIST } from '../utils/formatters';
 import { startReliableForegroundWatch } from '../services/locationFix';
 import { buildGoogleMapsNavUrl, haversineMeters } from '../utils/geo';
 import { COLORS, RADIUS, SHADOW } from '../theme/tokens';
 
-const LEAFLET_HTML = `<!doctype html>
+function buildLeafletHtml(apiBaseUrl) {
+  const cleanBase = String(apiBaseUrl || 'https://track.jgmindustries.in').replace(/\/+$/, '');
+  return `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <link rel="stylesheet" href="${cleanBase}/leaflet/leaflet.css" onerror="this.onerror=null;this.href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';" />
   <style>
     html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f172a; }
     .agent-pulse {
@@ -65,7 +69,7 @@ const LEAFLET_HTML = `<!doctype html>
 </head>
 <body>
   <div id="map"></div>
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="${cleanBase}/leaflet/leaflet.js"></script>
   <script>
     (function() {
       function postMsg(obj) {
@@ -73,10 +77,13 @@ const LEAFLET_HTML = `<!doctype html>
           window.ReactNativeWebView.postMessage(JSON.stringify(obj));
         }
       }
+      window.__initJgmMap = function() {
       if (typeof L === 'undefined') {
         postMsg({ type: 'MAP_ERROR', reason: 'Leaflet library failed to load' });
         return;
       }
+      if (window.__jgmMapInitialized) return;
+      window.__jgmMapInitialized = true;
       var map = L.map('map', { zoomControl: false }).setView([28.6139, 77.2090], 13);
 
       var tileLayers = {
@@ -271,10 +278,23 @@ const LEAFLET_HTML = `<!doctype html>
       };
 
       postMsg({ type: 'MAP_READY' });
+      };
+      if (typeof L !== 'undefined') {
+        window.__initJgmMap();
+      } else {
+        var fallbackScript = document.createElement('script');
+        fallbackScript.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+        fallbackScript.onload = window.__initJgmMap;
+        fallbackScript.onerror = function() {
+          postMsg({ type: 'MAP_ERROR', reason: 'Leaflet library failed to load' });
+        };
+        document.head.appendChild(fallbackScript);
+      }
     })();
   </script>
 </body>
 </html>`;
+}
 
 function formatDist(meters) {
   if (!Number.isFinite(meters)) return '—';
@@ -284,9 +304,24 @@ function formatDist(meters) {
 
 export default function MapScreen({ navigation }) {
   const { subscribePinEvents } = useAuth();
+  const { voiceState } = useLiveVoice();
   const insets = useSafeAreaInsets();
   const topInset = Math.max(insets.top, 24);
+  const bottomDockOffset = Math.max(insets.bottom, 10) + 78;
+  const inLiveVoice = voiceState?.status === 'connected' || voiceState?.status === 'connecting';
+  const topControlsOffset = topInset + (inLiveVoice ? 56 : 10);
   const webViewRef = useRef(null);
+  const [apiBaseUrl, setApiBaseUrl] = useState('https://track.jgmindustries.in');
+
+  useEffect(() => {
+    getApiBaseUrl()
+      .then((u) => {
+        if (u) setApiBaseUrl(u);
+      })
+      .catch(() => {});
+  }, []);
+
+  const leafletHtml = useMemo(() => buildLeafletHtml(apiBaseUrl), [apiBaseUrl]);
 
   const [mapReady, setMapReady] = useState(false);
   const [webViewKey, setWebViewKey] = useState(0);
@@ -487,12 +522,12 @@ export default function MapScreen({ navigation }) {
       <WebView
         key={webViewKey}
         ref={webViewRef}
-        originWhitelist={['https://*', 'about:blank']}
-        source={{ html: LEAFLET_HTML, baseUrl: 'https://track.jgmindustries.in' }}
+        originWhitelist={['https://*', 'http://*', 'about:blank']}
+        source={{ html: leafletHtml, baseUrl: apiBaseUrl }}
         applicationNameForUserAgent="JGMONE/1.0"
         onShouldStartLoadWithRequest={(req) => {
           const url = String(req?.url || '');
-          return url === 'about:blank' || url.startsWith('https://track.jgmindustries.in');
+          return url === 'about:blank' || url.startsWith(apiBaseUrl) || url.startsWith('https://track.jgmindustries.in');
         }}
         onMessage={handleWebViewMessage}
         onError={() => {
@@ -540,7 +575,7 @@ export default function MapScreen({ navigation }) {
       )}
 
       {/* Top Floating Controls: Tile Style Switcher & Status */}
-      <View style={[styles.topControls, { top: topInset + 10 }]}>
+      <View style={[styles.topControls, { top: topControlsOffset }]}>
         <View style={styles.layerBar}>
           {[
             { key: 'osm', label: 'OSM' },
@@ -597,7 +632,7 @@ export default function MapScreen({ navigation }) {
       </View>
 
       {gpsError ? (
-        <View style={[styles.gpsErrorBanner, { top: topInset + 56 }]}>
+        <View style={[styles.gpsErrorBanner, { top: topControlsOffset + 46 }]}>
           <Ionicons name="warning" size={14} color="#FEF2F2" />
           <Text style={styles.gpsErrorText}>{gpsError}</Text>
         </View>
@@ -607,7 +642,11 @@ export default function MapScreen({ navigation }) {
       <View
         style={[
           styles.fabStack,
-          selectedPin ? { bottom: 306 } : nextActivePin ? { bottom: 168 } : { bottom: 92 },
+          selectedPin
+            ? { bottom: bottomDockOffset + 214 }
+            : nextActivePin
+              ? { bottom: bottomDockOffset + 76 }
+              : { bottom: bottomDockOffset },
         ]}
       >
         <TouchableOpacity
@@ -642,7 +681,7 @@ export default function MapScreen({ navigation }) {
       {/* Compact Next Visit Floating Strip when no pin is selected */}
       {!selectedPin && nextActivePin && (
         <TouchableOpacity
-          style={styles.nextVisitBar}
+          style={[styles.nextVisitBar, { bottom: bottomDockOffset }]}
           activeOpacity={0.88}
           onPress={() => {
             setSelectedPinId(nextActivePin._id);
@@ -674,7 +713,7 @@ export default function MapScreen({ navigation }) {
 
       {/* Bottom Selected Pin Action Card */}
       {selectedPin && (
-        <View style={styles.pinSheet}>
+        <View style={[styles.pinSheet, { bottom: bottomDockOffset }]}>
           <View style={styles.sheetHandle} />
           <View style={styles.pinSheetHeader}>
             <View style={{ flex: 1 }}>

@@ -9,6 +9,7 @@
     "android": "expo run:android",
     "prebuild:android": "expo prebuild --platform android",
     "build:apk": "eas build --platform android --profile production",
+    "build:aab": "eas build --platform android --profile playstore",
     "build:apk:lan": "eas build --platform android --profile preview",
     "ios": "expo run:ios"
   },

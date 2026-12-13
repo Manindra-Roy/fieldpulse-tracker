@@ -367,6 +367,7 @@ router.patch('/profile', authenticate, async (req, res, next) => {
 
 // POST /api/auth/avatar (Upload or update own profile picture)
 router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, res, next) => {
+  let uploadedAvatarUrl = null;
   try {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ error: 'Profile image file (avatar) is required.' });
@@ -379,6 +380,7 @@ router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, r
 
     const prevUser = await User.findById(req.user.id).select('avatarUrl').lean();
     const uploaded = await uploadAvatarPhoto(req.file.buffer, imgCheck.mime);
+    uploadedAvatarUrl = uploaded.url;
     const updated = await User.findByIdAndUpdate(
       req.user.id,
       { $set: { avatarUrl: uploaded.url } },
@@ -386,6 +388,9 @@ router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, r
     ).populate('guiderId', 'name email phone avatarUrl');
 
     if (!updated) {
+      if (uploadedAvatarUrl) {
+        destroyCloudinaryAssetByUrl(uploadedAvatarUrl).catch(() => {});
+      }
       return res.status(404).json({ error: 'User not found' });
     }
 
@@ -428,6 +433,9 @@ router.post('/avatar', authenticate, uploadPhoto.single('avatar'), async (req, r
       user: await formatUserWithGuider(updated),
     });
   } catch (err) {
+    if (uploadedAvatarUrl) {
+      destroyCloudinaryAssetByUrl(uploadedAvatarUrl).catch(() => {});
+    }
     return next(err);
   }
 });

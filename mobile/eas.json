@@ -31,7 +31,25 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://track.jgmindustries.in",
-        "EXPO_PUBLIC_SOCKET_URL": "https://track.jgmindustries.in"
+        "EXPO_PUBLIC_SOCKET_URL": "https://track.jgmindustries.in",
+        "EXPO_PUBLIC_DISTRIBUTION_CHANNEL": "direct"
+      }
+    },
+    "playstore": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://track.jgmindustries.in",
+        "EXPO_PUBLIC_SOCKET_URL": "https://track.jgmindustries.in",
+        "EXPO_PUBLIC_DISTRIBUTION_CHANNEL": "playstore"
+      }
+    }
+  },
+  "submit": {
+    "playstore": {
+      "android": {
+        "track": "internal"
       }
     }
   }

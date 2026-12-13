@@ -10,6 +10,7 @@ const DispatchedPin = require('../src/models/DispatchedPin');
 const Geofence = require('../src/models/Geofence');
 const LocationLog = require('../src/models/LocationLog');
 const Message = require('../src/models/Message');
+const AppSetting = require('../src/models/AppSetting');
 
 async function createProductionAdmin() {
   const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
@@ -35,6 +36,7 @@ async function createProductionAdmin() {
     Geofence.syncIndexes(),
     LocationLog.syncIndexes(),
     Message.syncIndexes(),
+    AppSetting.syncIndexes(),
   ]);
 
   const passwordHash = await bcrypt.hash(password, 10);

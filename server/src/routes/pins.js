@@ -16,6 +16,27 @@ const router = express.Router();
 const MAX_CHECKIN_DISTANCE_METERS = 100;
 const isObjectIdString = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val);
 
+function pushInBackground(promiseFactory) {
+  Promise.resolve()
+    .then(promiseFactory)
+    .catch((err) => console.warn('[FCM] Background pin push error:', err?.message || err));
+}
+
+async function incrementActiveShiftVisits(agentId) {
+  const todayIST = getISTDateString();
+  const yesterdayIST = getYesterdayISTDateString();
+  const updatedToday = await DailySummary.findOneAndUpdate(
+    { agentId, date: todayIST, 'punchIn.time': { $ne: null }, 'punchOut.time': null },
+    { $inc: { visitsCompleted: 1 } }
+  );
+  if (!updatedToday) {
+    await DailySummary.findOneAndUpdate(
+      { agentId, date: yesterdayIST, 'punchIn.time': { $ne: null }, 'punchOut.time': null },
+      { $inc: { visitsCompleted: 1 } }
+    );
+  }
+}
+
 async function preValidateCheckInPin(req, res, next) {
   try {
     if (!isObjectIdString(req.params.id)) {
@@ -28,12 +49,14 @@ async function preValidateCheckInPin(req, res, next) {
     if (req.user.role === 'agent' && pin.agentId.toString() !== req.user.id) {
       return res.status(403).json({ error: 'This pin is not assigned to you' });
     }
-    if (
-      req.user.role === 'guider' &&
-      pin.agentId.toString() !== req.user.id &&
-      pin.guiderId.toString() !== req.user.id
-    ) {
-      return res.status(403).json({ error: 'Cannot check in pins from another team' });
+    if (req.user.role === 'guider' && pin.agentId.toString() !== req.user.id) {
+      if (pin.guiderId.toString() !== req.user.id) {
+        return res.status(403).json({ error: 'Cannot check in pins from another team' });
+      }
+      const targetAgent = await User.findById(pin.agentId).select('guiderId').lean();
+      if (!targetAgent?.guiderId || targetAgent.guiderId.toString() !== req.user.id) {
+        return res.status(403).json({ error: 'Agent is no longer assigned to your team' });
+      }
     }
     if (pin.status !== 'assigned') {
       return res.status(400).json({ error: `Cannot check in while pin status is '${pin.status}'` });
@@ -50,6 +73,17 @@ router.get('/', authenticate, async (req, res, next) => {
   try {
     const { status, date, agentId, mine } = req.query;
     const filter = {};
+
+    if (agentId !== undefined && agentId !== '' && (typeof agentId !== 'string' || !mongoose.Types.ObjectId.isValid(agentId))) {
+      return res.status(400).json({ error: 'Invalid agentId filter' });
+    }
+    if (
+      req.query.guiderId !== undefined &&
+      req.query.guiderId !== '' &&
+      (typeof req.query.guiderId !== 'string' || !mongoose.Types.ObjectId.isValid(req.query.guiderId))
+    ) {
+      return res.status(400).json({ error: 'Invalid guiderId filter' });
+    }
 
     const validAgentId =
       typeof agentId === 'string' && mongoose.Types.ObjectId.isValid(agentId) ? agentId : null;
@@ -116,16 +150,16 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
     if (
       typeof agentId !== 'string' ||
       !mongoose.Types.ObjectId.isValid(agentId) ||
-      !title ||
+      typeof title !== 'string' ||
+      !title.trim() ||
       !isValidLatLng(numLat, numLng)
     ) {
       return res.status(400).json({ error: 'Valid agentId, title, and lat/lng are required' });
     }
 
     const agent = await User.findById(agentId).lean();
-    const allowedTargetRoles = req.user.role === 'admin' ? ['agent', 'guider'] : ['agent'];
-    if (!agent || !allowedTargetRoles.includes(agent.role) || !agent.isActive) {
-      return res.status(404).json({ error: 'Target user not found or inactive' });
+    if (!agent || agent.role !== 'agent' || !agent.isActive) {
+      return res.status(404).json({ error: 'Target field agent not found or inactive' });
     }
 
     if (
@@ -142,9 +176,9 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
       agentId: agent._id,
       guiderId,
       date: todayIST,
-      title: String(title).trim(),
-      address: address ? String(address).trim() : '',
-      notes: notes ? String(notes).trim() : '',
+      title: title.trim(),
+      address: typeof address === 'string' ? address.trim() : '',
+      notes: typeof notes === 'string' ? notes.trim() : '',
       priority: ['low', 'normal', 'high', 'urgent'].includes(priority) ? priority : 'normal',
       lat: numLat,
       lng: numLng,
@@ -164,22 +198,23 @@ router.post('/', authenticate, authorize('admin', 'guider'), async (req, res, ne
       io.to('admins').emit('guider:pin_updated', populatedPin);
     }
 
-    // Send high-priority FCM push alert to Android app
-    const fcmResult = await sendPushToUser(agent._id, {
-      title: `New Field Pin: ${populatedPin.title}`,
-      body: populatedPin.address || populatedPin.notes || 'Tap to navigate and check in on arrival.',
-      data: {
-        type: 'PIN_DISPATCHED',
-        pinId: populatedPin._id.toString(),
-        lat: populatedPin.lat,
-        lng: populatedPin.lng,
-        title: populatedPin.title,
-      },
-    });
+    // Send high-priority FCM push alert asynchronously so slow FCM never stalls HTTP dispatch
+    pushInBackground(() =>
+      sendPushToUser(agent._id, {
+        title: `New Field Pin: ${populatedPin.title}`.slice(0, 100),
+        body: (populatedPin.address || populatedPin.notes || 'Tap to navigate and check in on arrival.').slice(0, 140),
+        data: {
+          type: 'PIN_DISPATCHED',
+          pinId: populatedPin._id.toString(),
+          lat: populatedPin.lat,
+          lng: populatedPin.lng,
+          title: populatedPin.title,
+        },
+      })
+    );
 
     return res.status(201).json({
       pin: populatedPin,
-      fcm: fcmResult,
     });
   } catch (err) {
     return next(err);
@@ -281,23 +316,7 @@ router.post(
 
       let updatedAgentState = null;
       if (autoCompleteVisit) {
-        const todayIST = getISTDateString();
-        const yesterdayIST = getYesterdayISTDateString();
-        const updatedToday = await DailySummary.findOneAndUpdate(
-          { agentId: updatedPin.agentId, date: todayIST },
-          { $inc: { visitsCompleted: 1 } }
-        );
-        if (!updatedToday) {
-          await DailySummary.findOneAndUpdate(
-            {
-              agentId: updatedPin.agentId,
-              date: yesterdayIST,
-              'punchIn.time': { $ne: null },
-              'punchOut.time': null,
-            },
-            { $inc: { visitsCompleted: 1 } }
-          );
-        }
+        await incrementActiveShiftVisits(updatedPin.agentId);
         updatedAgentState = telemetryEngine.incrementVisitsCompleted(
           updatedPin.agentId.toString(),
           1
@@ -327,6 +346,9 @@ router.post(
 
       return res.json({ pin: populated, distanceMeters, autoCompleted: autoCompleteVisit });
     } catch (err) {
+      if (uploadedPhotoUrl) {
+        destroyCloudinaryAssetByUrl(uploadedPhotoUrl).catch(() => {});
+      }
       return next(err);
     }
   }
@@ -345,12 +367,14 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
     if (req.user.role === 'agent' && existingPin.agentId.toString() !== req.user.id) {
       return res.status(403).json({ error: 'This pin is not assigned to you' });
     }
-    if (
-      req.user.role === 'guider' &&
-      existingPin.agentId.toString() !== req.user.id &&
-      existingPin.guiderId.toString() !== req.user.id
-    ) {
-      return res.status(403).json({ error: 'Cannot check out pins from another team' });
+    if (req.user.role === 'guider' && existingPin.agentId.toString() !== req.user.id) {
+      if (existingPin.guiderId.toString() !== req.user.id) {
+        return res.status(403).json({ error: 'Cannot check out pins from another team' });
+      }
+      const targetAgent = await User.findById(existingPin.agentId).select('guiderId').lean();
+      if (!targetAgent?.guiderId || targetAgent.guiderId.toString() !== req.user.id) {
+        return res.status(403).json({ error: 'Agent is no longer assigned to your team' });
+      }
     }
     if (existingPin.status !== 'arrived') {
       return res.status(400).json({ error: 'You must check in (arrived) before completing check-out' });
@@ -368,7 +392,7 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
       remarks,
     } = req.body || {};
 
-    if (!leadName || !String(leadName).trim() || !outcome || !String(outcome).trim()) {
+    if (typeof leadName !== 'string' || !leadName.trim() || typeof outcome !== 'string' || !outcome.trim()) {
       return res.status(400).json({ error: 'leadName and outcome are required to complete visit' });
     }
 
@@ -394,12 +418,12 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
           status: 'completed',
           completedAt: new Date(),
           checkOutLocation,
-          leadName: String(leadName).trim(),
-          leadPhone: leadPhone ? String(leadPhone).trim() : '',
-          category: category ? String(category).trim() : '',
-          outcome: String(outcome).trim(),
-          materialsGiven: materialsGiven ? String(materialsGiven).trim() : '',
-          remarks: remarks ? String(remarks).trim() : '',
+          leadName: leadName.trim(),
+          leadPhone: typeof leadPhone === 'string' ? leadPhone.trim() : '',
+          category: typeof category === 'string' ? category.trim() : '',
+          outcome: outcome.trim(),
+          materialsGiven: typeof materialsGiven === 'string' ? materialsGiven.trim() : '',
+          remarks: typeof remarks === 'string' ? remarks.trim() : '',
         },
       },
       { new: true }
@@ -410,18 +434,7 @@ router.post('/:id/check-out', authenticate, async (req, res, next) => {
     }
 
     // Increment visitsCompleted in active DailySummary (supports overnight IST shifts) and live RAM
-    const todayIST = getISTDateString();
-    const yesterdayIST = getYesterdayISTDateString();
-    const updatedToday = await DailySummary.findOneAndUpdate(
-      { agentId: pin.agentId, date: todayIST },
-      { $inc: { visitsCompleted: 1 } }
-    );
-    if (!updatedToday) {
-      await DailySummary.findOneAndUpdate(
-        { agentId: pin.agentId, date: yesterdayIST, 'punchIn.time': { $ne: null }, 'punchOut.time': null },
-        { $inc: { visitsCompleted: 1 } }
-      );
-    }
+    await incrementActiveShiftVisits(pin.agentId);
     const updatedAgentState = telemetryEngine.incrementVisitsCompleted(pin.agentId.toString(), 1);
 
     const populated = await DispatchedPin.findById(pin._id)
@@ -454,12 +467,20 @@ router.patch('/:id/cancel', authenticate, authorize('admin', 'guider'), async (r
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ error: 'Invalid pin ID' });
     }
-    const existing = await DispatchedPin.findById(req.params.id).select('guiderId status').lean();
+    const existing = await DispatchedPin.findById(req.params.id).select('agentId guiderId status').lean();
     if (!existing) {
       return res.status(404).json({ error: 'Pin not found' });
     }
-    if (req.user.role === 'guider' && existing.guiderId.toString() !== req.user.id) {
-      return res.status(403).json({ error: 'Cannot cancel pins from another team' });
+    if (req.user.role === 'guider') {
+      if (existing.guiderId.toString() !== req.user.id) {
+        return res.status(403).json({ error: 'Cannot cancel pins from another team' });
+      }
+      if (existing.agentId && existing.agentId.toString() !== req.user.id) {
+        const targetAgent = await User.findById(existing.agentId).select('guiderId').lean();
+        if (!targetAgent?.guiderId || targetAgent.guiderId.toString() !== req.user.id) {
+          return res.status(403).json({ error: 'Agent is no longer assigned to your team' });
+        }
+      }
     }
     if (existing.status === 'completed' || existing.status === 'cancelled') {
       return res.status(400).json({ error: `Pin is already ${existing.status}` });
@@ -469,8 +490,8 @@ router.patch('/:id/cancel', authenticate, authorize('admin', 'guider'), async (r
       status: 'cancelled',
       cancelledAt: new Date(),
     };
-    if (req.body?.remarks) {
-      cancelUpdate.remarks = String(req.body.remarks).trim();
+    if (typeof req.body?.remarks === 'string' && req.body.remarks.trim()) {
+      cancelUpdate.remarks = req.body.remarks.trim();
     }
 
     const pin = await DispatchedPin.findOneAndUpdate(
@@ -494,11 +515,13 @@ router.patch('/:id/cancel', authenticate, authorize('admin', 'guider'), async (r
       io.to('admins').emit('guider:pin_updated', populated);
     }
 
-    await sendPushToUser(pin.agentId, {
-      title: `Pin Cancelled: ${pin.title}`,
-      body: pin.remarks || 'Your guider has cancelled this pin assignment.',
-      data: { type: 'PIN_CANCELLED', pinId: pin._id.toString() },
-    });
+    pushInBackground(() =>
+      sendPushToUser(pin.agentId, {
+        title: `Pin Cancelled: ${pin.title}`.slice(0, 100),
+        body: (pin.remarks || 'Your guider has cancelled this pin assignment.').slice(0, 140),
+        data: { type: 'PIN_CANCELLED', pinId: pin._id.toString() },
+      })
+    );
 
     return res.json({ pin: populated });
   } catch (err) {

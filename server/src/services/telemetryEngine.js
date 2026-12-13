@@ -1,6 +1,6 @@
-const bpipMod = require('@turf/boolean-point-in-polygon');
-const booleanPointInPolygon = bpipMod.booleanPointInPolygon || bpipMod.default;
-const { point: turfPoint } = require('@turf/helpers');
+const turf = require('@turf/turf');
+const booleanPointInPolygon = turf.booleanPointInPolygon;
+const turfPoint = turf.point;
 const DailySummary = require('../models/DailySummary');
 const LocationLog = require('../models/LocationLog');
 const Geofence = require('../models/Geofence');
@@ -39,6 +39,8 @@ class TelemetryEngine {
     this.activeAgents = new Map();
     this.hydratingAgents = new Map();
     this.punchingOutAgents = new Set();
+    this.punchOutEpoch = new Map();
+    this.recentPunchOuts = new Map();
     this.agentFlushPromises = new Map();
     this.locationBuffer = [];
     this.dirtySummaries = new Map();
@@ -48,10 +50,26 @@ class TelemetryEngine {
     this.flushPromise = null;
   }
 
+  _isRecentlyPunchedOut(agentId) {
+    const ts = this.recentPunchOuts.get(agentId);
+    if (!ts) return false;
+    if (Date.now() - ts > 60000) {
+      this.recentPunchOuts.delete(agentId);
+      return false;
+    }
+    return true;
+  }
+
   _getApplicableFences(agentId, guiderId) {
     return this.geofenceCache.filter((fence) => {
       if (fence.assignedAgentIds.length > 0) {
         return fence.assignedAgentIds.includes(agentId);
+      }
+      if (fence.scope === 'org') {
+        return true;
+      }
+      if (fence.scope === 'team') {
+        return Boolean(guiderId && fence.guiderId === guiderId);
       }
       if (fence.ownerRole === 'admin') {
         return true;
@@ -66,21 +84,30 @@ class TelemetryEngine {
   async reloadGeofences() {
     try {
       const fences = await Geofence.find({ isActive: true })
-        .populate('guiderId', 'role')
+        .populate('guiderId', 'role isActive')
         .lean();
-      this.geofenceCache = fences.map((f) => ({
-        id: f._id.toString(),
-        name: f.name,
-        guiderId: f.guiderId?._id
-          ? f.guiderId._id.toString()
-          : f.guiderId
-            ? f.guiderId.toString()
-            : null,
-        ownerRole: f.guiderId?.role || 'guider',
-        assignedAgentIds: (f.assignedAgentIds || []).map((id) => id.toString()),
-        color: f.color,
-        geometry: f.geometry,
-      }));
+      this.geofenceCache = fences
+        .filter((f) => !f.guiderId || f.guiderId.isActive !== false)
+        .map((f) => {
+          const ownerRole = f.guiderId?.role || 'guider';
+          const assignedAgentIds = (f.assignedAgentIds || []).map((id) => id.toString());
+          const scope =
+            f.scope || (assignedAgentIds.length > 0 ? 'targeted' : ownerRole === 'admin' ? 'org' : 'team');
+          return {
+            id: f._id.toString(),
+            name: f.name,
+            guiderId: f.guiderId?._id
+              ? f.guiderId._id.toString()
+              : f.guiderId
+                ? f.guiderId.toString()
+                : null,
+            ownerRole,
+            scope,
+            assignedAgentIds,
+            color: f.color,
+            geometry: f.geometry,
+          };
+        });
       console.log(`[Telemetry] Loaded ${this.geofenceCache.length} active geofences`);
 
       // Prune deleted or unassigned geofence IDs from every live agent's breach set
@@ -107,11 +134,15 @@ class TelemetryEngine {
   syncUserUpdate(user) {
     if (!user) return;
     const id = (user._id || user.id).toString();
+    const existing = this.activeAgents.get(id);
     if (!user.isActive || !['agent', 'guider'].includes(user.role)) {
       this.activeAgents.delete(id);
+      if (existing?.date) {
+        this.dirtySummaries.delete(`${id}_${existing.date}`);
+      }
       return;
     }
-    const state = this.activeAgents.get(id);
+    const state = existing;
     if (state) {
       state.name = user.name || state.name;
       state.role = user.role || state.role || 'agent';
@@ -120,11 +151,24 @@ class TelemetryEngine {
       if (user.avatarUrl !== undefined) {
         state.avatarUrl = user.avatarUrl || '';
       }
-      state.guiderId = user.guiderId?._id
+      const nextGuiderId = user.guiderId?._id
         ? user.guiderId._id.toString()
         : user.guiderId
           ? user.guiderId.toString()
           : null;
+      if (state.guiderId !== nextGuiderId) {
+        state.guiderId = nextGuiderId;
+        if (state.breachedGeofences && state.breachedGeofences.size > 0) {
+          const applicableIds = new Set(
+            this._getApplicableFences(state.agentId, state.guiderId).map((f) => f.id)
+          );
+          for (const fId of Array.from(state.breachedGeofences)) {
+            if (!applicableIds.has(fId)) {
+              state.breachedGeofences.delete(fId);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -186,10 +230,12 @@ class TelemetryEngine {
             timestamp: s.lastValidPoint?.lat !== null && s.lastValidPoint?.lat !== undefined ? ts : 0,
             accuracy: s.lastValidPoint?.accuracy ?? null,
           },
-          lastRecordedTimestamp: ts,
+          lastRecordedTimestamp: s.lastRecordedTimestamp || ts,
           lastSeen: ts,
           geofenceBreaches: s.geofenceBreaches || 0,
           breachedGeofences: new Set(),
+          consecutiveSpikes: 0,
+          lastSpikeCandidate: null,
           punchedIn: true,
         });
       }
@@ -228,6 +274,7 @@ class TelemetryEngine {
   registerPunchIn(agent, summary) {
     const agentId = agent._id ? agent._id.toString() : agent.id;
     this.punchingOutAgents.delete(agentId);
+    this.recentPunchOuts.delete(agentId);
     const guiderId = agent.guiderId ? agent.guiderId.toString() : null;
     const punchTimeMs = summary.punchIn?.time ? new Date(summary.punchIn.time).getTime() : Date.now();
     const hasLastValid =
@@ -264,10 +311,12 @@ class TelemetryEngine {
         timestamp: hasLastValid ? lastTs : 0,
         accuracy: summary.lastValidPoint?.accuracy ?? null,
       },
-      lastRecordedTimestamp: lastTs,
+      lastRecordedTimestamp: summary.lastRecordedTimestamp || lastTs,
       lastSeen: lastTs,
       geofenceBreaches: summary.geofenceBreaches || 0,
       breachedGeofences: new Set(),
+      consecutiveSpikes: 0,
+      lastSpikeCandidate: null,
       punchedIn: true,
     };
 
@@ -293,6 +342,7 @@ class TelemetryEngine {
   beginPunchOut(agentId) {
     const id = agentId.toString();
     this.punchingOutAgents.add(id);
+    this.punchOutEpoch.set(id, (this.punchOutEpoch.get(id) || 0) + 1);
     const state = this.activeAgents.get(id);
     if (state) {
       state.punchingOut = true;
@@ -303,6 +353,7 @@ class TelemetryEngine {
   cancelPunchOut(agentId) {
     const id = agentId.toString();
     this.punchingOutAgents.delete(id);
+    this.recentPunchOuts.delete(id);
     const state = this.activeAgents.get(id);
     if (state) {
       state.punchingOut = false;
@@ -315,6 +366,8 @@ class TelemetryEngine {
   unregisterPunchOut(agentId, dateIST = null) {
     const id = agentId.toString();
     this.punchingOutAgents.delete(id);
+    this.punchOutEpoch.set(id, (this.punchOutEpoch.get(id) || 0) + 1);
+    this.recentPunchOuts.set(id, Date.now());
     const state = this.activeAgents.get(id);
     this.activeAgents.delete(id);
     if (dateIST) {
@@ -359,6 +412,7 @@ class TelemetryEngine {
     }
 
     if (!state) {
+      const startEpoch = this.punchOutEpoch.get(agentId) || 0;
       // Serialize concurrent initial hydrations for the same agent
       if (!this.hydratingAgents.has(agentId)) {
         const hydrationPromise = (async () => {
@@ -384,7 +438,11 @@ class TelemetryEngine {
             }
           }
 
-          if (this.punchingOutAgents.has(agentId)) {
+          if (
+            this.punchingOutAgents.has(agentId) ||
+            (this.punchOutEpoch.get(agentId) || 0) !== startEpoch ||
+            this._isRecentlyPunchedOut(agentId)
+          ) {
             return { punchedOutToday: true, summary: existingSummary || {} };
           }
 
@@ -402,7 +460,12 @@ class TelemetryEngine {
       }
 
       const hydrated = await this.hydratingAgents.get(agentId);
-      if (this.punchingOutAgents.has(agentId) || hydrated?.punchedOutToday) {
+      if (
+        this.punchingOutAgents.has(agentId) ||
+        (this.punchOutEpoch.get(agentId) || 0) !== startEpoch ||
+        this._isRecentlyPunchedOut(agentId) ||
+        hydrated?.punchedOutToday
+      ) {
         return {
           accepted: 0,
           deduplicated: points.length,
@@ -499,6 +562,8 @@ class TelemetryEngine {
       if (isAccurate) {
         if (state.lastValidPoint.lat === null || state.lastValidPoint.lng === null) {
           state.lastValidPoint = { lat, lng, timestamp: pointTs, accuracy };
+          state.consecutiveSpikes = 0;
+          state.lastSpikeCandidate = null;
         } else {
           const displacement = haversineMeters(
             state.lastValidPoint.lat,
@@ -513,13 +578,46 @@ class TelemetryEngine {
             state.liveDistanceMeters += displacement;
             distanceAddedMeters += displacement;
             state.lastValidPoint = { lat, lng, timestamp: pointTs, accuracy };
+            state.consecutiveSpikes = 0;
+            state.lastSpikeCandidate = null;
             if (speedKmh === 0 && Number.isFinite(impliedSpeedKmh)) {
               speedKmh = Number(impliedSpeedKmh.toFixed(1));
             }
           } else if (displacement < MIN_DISPLACEMENT_METERS) {
             // Stationary anti-drift: keep anchor coordinates and anchor timestamp intact
+            state.consecutiveSpikes = 0;
+            state.lastSpikeCandidate = null;
           } else {
-            // Implied speed > 120 km/h (GPS teleport spike): do not pollute distance or anchor
+            // Implied speed > 120 km/h: guard against stale anchor lockout if 3+ consecutive
+            // accurate points form a mutually consistent cluster
+            const prevCand = state.lastSpikeCandidate;
+            const candConsistent =
+              prevCand &&
+              pointTs > prevCand.timestamp &&
+              (haversineMeters(prevCand.lat, prevCand.lng, lat, lng) /
+                ((pointTs - prevCand.timestamp) / 1000)) *
+                3.6 <=
+                MAX_SPEED_KMH;
+            state.consecutiveSpikes = candConsistent ? (state.consecutiveSpikes || 1) + 1 : 1;
+            state.lastSpikeCandidate = { lat, lng, timestamp: pointTs, accuracy };
+            if (state.consecutiveSpikes >= 3) {
+              state.lastValidPoint = { lat, lng, timestamp: pointTs, accuracy };
+              state.consecutiveSpikes = 0;
+              state.lastSpikeCandidate = null;
+            } else {
+              isSpike = true;
+            }
+          }
+        }
+      } else {
+        // Also reject implausible >120 km/h teleports on coarse/null-accuracy points
+        const refLat = state.lastValidPoint?.lat ?? state.lat;
+        const refLng = state.lastValidPoint?.lng ?? state.lng;
+        const refTs = state.lastValidPoint?.timestamp || state.lastSeen;
+        if (isValidLatLng(refLat, refLng) && refTs && pointTs > refTs) {
+          const coarseDisp = haversineMeters(refLat, refLng, lat, lng);
+          const coarseSpeed = (coarseDisp / ((pointTs - refTs) / 1000)) * 3.6;
+          if (coarseDisp >= 500 && coarseSpeed > MAX_SPEED_KMH) {
             isSpike = true;
           }
         }
@@ -542,9 +640,7 @@ class TelemetryEngine {
         state.lat = lat;
         state.lng = lng;
         state.accuracy = accuracy;
-      }
-      if (accuracy !== null && accuracy <= MAX_GEOFENCE_ACCURACY_METERS) {
-        latestAccurateFix = true;
+        latestAccurateFix = accuracy !== null && accuracy <= MAX_GEOFENCE_ACCURACY_METERS;
       }
 
       state.speedKmh = Number(Math.min(speedKmh, MAX_SPEED_KMH).toFixed(1));
@@ -566,12 +662,13 @@ class TelemetryEngine {
 
       if (shouldPersistLog) {
         if (this.locationBuffer.length >= MAX_BUFFER_SIZE) {
-          this.locationBuffer.shift();
+          this.locationBuffer = this.locationBuffer.slice(-Math.floor(MAX_BUFFER_SIZE * 0.9));
         }
-        // Omit null/unused fields to keep BSON documents compact on Atlas storage
+        // Omit null/unused fields to keep BSON documents compact on Atlas storage;
+        // key date to active shift state.date so overnight playback stays unified.
         const logDoc = {
           agentId: agent._id,
-          date: getISTDateString(pointTs),
+          date: state.date || getISTDateString(pointTs),
           lat: Number(lat.toFixed(6)),
           lng: Number(lng.toFixed(6)),
           speed: state.speedKmh,
@@ -666,6 +763,7 @@ class TelemetryEngine {
             date: state.date,
             liveDistanceMeters: roundedDist,
             lastValidPoint: { ...state.lastValidPoint },
+            lastRecordedTimestamp: state.lastRecordedTimestamp || 0,
             lastBattery: state.battery,
             lastSpeedKmh: state.speedKmh,
             geofenceBreaches: state.geofenceBreaches || 0,
@@ -802,30 +900,73 @@ class TelemetryEngine {
     const runFlush = async () => {
       let locationsFlushed = 0;
       let summariesFlushed = 0;
+      let hadError = false;
 
       try {
         if (locationsToInsert.length > 0) {
-          await LocationLog.insertMany(locationsToInsert, { ordered: false });
-          locationsFlushed = locationsToInsert.length;
+          try {
+            await LocationLog.insertMany(locationsToInsert, { ordered: false });
+            locationsFlushed = locationsToInsert.length;
+          } catch (locErr) {
+            hadError = true;
+            console.error('[Telemetry] LocationLog flush error:', locErr.message);
+            const isSchemaError = locErr.name === 'ValidationError' || locErr.name === 'CastError';
+            if (!isSchemaError) {
+              if (locErr.name === 'MongoBulkWriteError' && Array.isArray(locErr.writeErrors)) {
+                locationsFlushed = locErr.result?.insertedCount || 0;
+                const retryDocs = [];
+                for (const we of locErr.writeErrors) {
+                  const idx = we?.index ?? we?.err?.index;
+                  const code = we?.code ?? we?.err?.code;
+                  // Skip duplicate-key (11000) or document-validation (121) poison docs; retry transient errors
+                  if (Number.isInteger(idx) && locationsToInsert[idx] && code !== 11000 && code !== 121) {
+                    retryDocs.push(locationsToInsert[idx]);
+                  }
+                }
+                if (retryDocs.length > 0) {
+                  this.locationBuffer = retryDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
+                }
+              } else {
+                this.locationBuffer = locationsToInsert
+                  .concat(this.locationBuffer)
+                  .slice(-MAX_BUFFER_SIZE);
+              }
+            }
+          }
         }
 
         if (summariesToUpdate.length > 0) {
-          const ops = summariesToUpdate.map((item) => ({
-            updateOne: {
-              filter: { agentId: item.agentId, date: item.date, 'punchOut.time': null },
-              update: {
-                $set: {
-                  liveDistanceMeters: item.liveDistanceMeters,
-                  lastValidPoint: item.lastValidPoint,
-                  lastBattery: item.lastBattery,
-                  lastSpeedKmh: item.lastSpeedKmh,
-                  geofenceBreaches: item.geofenceBreaches,
+          try {
+            const ops = summariesToUpdate.map((item) => ({
+              updateOne: {
+                filter: { agentId: item.agentId, date: item.date, 'punchOut.time': null },
+                update: {
+                  $set: {
+                    liveDistanceMeters: item.liveDistanceMeters,
+                    lastValidPoint: item.lastValidPoint,
+                    lastRecordedTimestamp: item.lastRecordedTimestamp || 0,
+                    lastBattery: item.lastBattery,
+                    lastSpeedKmh: item.lastSpeedKmh,
+                    geofenceBreaches: item.geofenceBreaches,
+                  },
                 },
               },
-            },
-          }));
-          await DailySummary.bulkWrite(ops, { ordered: false });
-          summariesFlushed = ops.length;
+            }));
+            await DailySummary.bulkWrite(ops, { ordered: false });
+            summariesFlushed = ops.length;
+          } catch (sumErr) {
+            hadError = true;
+            console.error('[Telemetry] DailySummary flush error:', sumErr.message);
+            const isSchemaError = sumErr.name === 'ValidationError' || sumErr.name === 'CastError';
+            if (!isSchemaError) {
+              for (const item of summariesToUpdate) {
+                const key = `${item.agentId.toString()}_${item.date}`;
+                if (!this.dirtySummaries.has(key)) {
+                  this.dirtySummaries.set(key, item);
+                }
+              }
+            }
+          }
         }
 
         if (locationsFlushed > 0 || summariesFlushed > 0) {
@@ -833,29 +974,12 @@ class TelemetryEngine {
             `[Telemetry] Flushed ${locationsFlushed} location_logs and ${summariesFlushed} daily_summaries`
           );
         }
-      } catch (err) {
-        console.error('[Telemetry] Flush error:', err.message);
-        const isSchemaError = err.name === 'ValidationError' || err.name === 'CastError';
-        const isPartialBulk = err.name === 'MongoBulkWriteError' && err.result?.insertedCount > 0;
-        // Re-queue unsaved points only on transient failures (never poison buffer with ValidationError or already-inserted bulk docs)
-        if (!isSchemaError && !isPartialBulk && locationsFlushed === 0 && locationsToInsert.length > 0) {
-          this.locationBuffer = locationsToInsert.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
-        }
-        // Re-queue unsaved DailySummary updates without clobbering newer updates
-        if (!isSchemaError && summariesFlushed === 0 && summariesToUpdate.length > 0) {
-          for (const item of summariesToUpdate) {
-            const key = `${item.agentId.toString()}_${item.date}`;
-            if (!this.dirtySummaries.has(key)) {
-              this.dirtySummaries.set(key, item);
-            }
-          }
-        }
       } finally {
         this.isFlushing = false;
         this.flushPromise = null;
       }
 
-      return { locationsFlushed, summariesFlushed };
+      return { locationsFlushed, summariesFlushed, hadError };
     };
 
     this.flushPromise = runFlush();
@@ -898,9 +1022,22 @@ class TelemetryEngine {
       } catch (err) {
         console.error('[Telemetry] Agent flush error:', err.message);
         const isSchemaError = err.name === 'ValidationError' || err.name === 'CastError';
-        const isPartialBulk = err.name === 'MongoBulkWriteError' && err.result?.insertedCount > 0;
-        if (!isSchemaError && !isPartialBulk) {
-          this.locationBuffer = agentDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
+        if (!isSchemaError) {
+          if (err.name === 'MongoBulkWriteError' && Array.isArray(err.writeErrors)) {
+            const retryDocs = [];
+            for (const we of err.writeErrors) {
+              const idx = we?.index ?? we?.err?.index;
+              const code = we?.code ?? we?.err?.code;
+              if (Number.isInteger(idx) && agentDocs[idx] && code !== 11000 && code !== 121) {
+                retryDocs.push(agentDocs[idx]);
+              }
+            }
+            if (retryDocs.length > 0) {
+              this.locationBuffer = retryDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
+            }
+          } else {
+            this.locationBuffer = agentDocs.concat(this.locationBuffer).slice(-MAX_BUFFER_SIZE);
+          }
         }
         throw err;
       } finally {

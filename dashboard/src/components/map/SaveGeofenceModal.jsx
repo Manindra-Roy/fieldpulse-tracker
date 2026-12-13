@@ -121,7 +121,9 @@ export default function SaveGeofenceModal({ geometry, agents, isAdmin = false, o
                 : 'Assign Agents (leave empty to apply to entire team)'}
             </label>
             <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-200 bg-[#F6F8F6] p-2">
-              {agents.map((ag) => (
+              {agents
+                .filter((ag) => !ag.role || ag.role === 'agent')
+                .map((ag) => (
                 <label
                   key={ag.agentId}
                   className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 hover:bg-white"
@@ -133,11 +135,6 @@ export default function SaveGeofenceModal({ geometry, agents, isAdmin = false, o
                     className="rounded border-slate-300 text-[#16A34A] accent-[#16A34A]"
                   />
                   <span>{ag.name}</span>
-                  {ag.role === 'guider' && (
-                    <span className="rounded-md border border-orange-200 bg-orange-50 px-1.5 py-0.5 text-[9px] font-bold uppercase text-[#C2571A]">
-                      Guider
-                    </span>
-                  )}
                 </label>
               ))}
             </div>

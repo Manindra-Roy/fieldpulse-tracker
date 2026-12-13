@@ -40,6 +40,11 @@ async function ensureMicPermission() {
     if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
       throw new Error('Microphone permission denied. Allow Microphone access in Settings to join live voice.');
     }
+    if (Number(Platform.Version) >= 31 && PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT) {
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT).catch(
+        () => {}
+      );
+    }
     return;
   }
 
@@ -204,6 +209,8 @@ export class MobileLiveVoiceClient {
     this.appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active' && this.roomId) {
         setNativeAudioRoute(true, this.speakerOn);
+      } else if (nextState !== 'active' && this.pttActive) {
+        this.setPttActive(false);
       }
     });
   }
@@ -368,12 +375,11 @@ export class MobileLiveVoiceClient {
       return true;
     }
 
-    if (this.roomId || this.status === 'connecting') {
-      this.leaveRoom();
-    }
-
+    const previousRoomId = this.roomId;
     const mySeq = ++this.joinSeq;
-    this.status = 'connecting';
+    if (!previousRoomId) {
+      this.status = 'connecting';
+    }
     this.error = '';
     this.emitSnapshot();
 
@@ -398,19 +404,18 @@ export class MobileLiveVoiceClient {
       await ensureMicPermission();
       if (this.destroyed || this.joinSeq !== mySeq) return false;
 
-      const { mediaDevices } = getWebRTC();
-      const stream = await mediaDevices.getUserMedia({
-        audio: true,
-        video: false,
-      });
-      if (this.destroyed || this.joinSeq !== mySeq) {
-        releaseStream(stream);
-        return false;
+      if (!this.localStream) {
+        const { mediaDevices } = getWebRTC();
+        const stream = await mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        if (this.destroyed || this.joinSeq !== mySeq) {
+          releaseStream(stream);
+          return false;
+        }
+        this.localStream = stream;
       }
-      if (this.localStream && this.localStream !== stream) {
-        releaseStream(this.localStream);
-      }
-      this.localStream = stream;
 
       await setNativeAudioRoute(true, this.speakerOn);
       if (this.destroyed || this.joinSeq !== mySeq) {
@@ -434,10 +439,31 @@ export class MobileLiveVoiceClient {
           (ack) => {
             clearTimeout(timeout);
             if (timedOut || this.destroyed || this.joinSeq !== mySeq) {
-              if (ack?.ok && socket.connected) {
+              if (ack?.ok && socket.connected && !previousRoomId) {
                 socket.emit('voice_room:leave');
               }
               return;
+            }
+            if (ack?.ok) {
+              if (previousRoomId && previousRoomId !== ack.roomId) {
+                for (const sid of Array.from(this.peers.keys())) {
+                  this.closePeer(sid);
+                }
+              }
+              this.roomId = ack.roomId;
+              this.roomName = ack.roomName || roomId;
+              this.lastRoomId = ack.roomId;
+              this.selfSocketId = ack.selfSocketId || socket.id;
+              this.connectedAt = Date.now();
+              this.iceServers =
+                Array.isArray(ack.iceServers) && ack.iceServers.length > 0
+                  ? ack.iceServers
+                  : DEFAULT_ICE_SERVERS;
+              this.participants.clear();
+              this.locallyMutedPeers.clear();
+              for (const p of ack.participants || []) {
+                this.participants.set(p.socketId, p);
+              }
             }
             resolve(ack || { ok: false, error: 'No response from voice server' });
           }
@@ -445,33 +471,17 @@ export class MobileLiveVoiceClient {
       });
 
       if (this.destroyed || this.joinSeq !== mySeq) {
-        if (res?.ok && socket.connected) {
+        if (res?.ok && socket.connected && !previousRoomId) {
           socket.emit('voice_room:leave');
         }
         return false;
       }
 
       if (!res?.ok) {
-        if (timedOut && socket.connected) {
+        if (timedOut && socket.connected && !previousRoomId) {
           socket.emit('voice_room:leave');
         }
         throw new Error(res?.error || 'Could not join voice channel');
-      }
-
-      this.roomId = res.roomId;
-      this.roomName = res.roomName || roomId;
-      this.lastRoomId = res.roomId;
-      this.selfSocketId = res.selfSocketId || socket.id;
-      this.connectedAt = Date.now();
-      this.iceServers =
-        Array.isArray(res.iceServers) && res.iceServers.length > 0
-          ? res.iceServers
-          : DEFAULT_ICE_SERVERS;
-
-      this.participants.clear();
-      this.locallyMutedPeers.clear();
-      for (const p of res.participants || []) {
-        this.participants.set(p.socketId, p);
       }
 
       this.status = 'connected';
@@ -494,7 +504,11 @@ export class MobileLiveVoiceClient {
         return false;
       }
       this.error = err?.message || 'Could not start live voice session';
-      this.cleanupLocalAndPeers();
+      if (previousRoomId && this.roomId === previousRoomId) {
+        this.status = 'connected';
+      } else {
+        this.cleanupLocalAndPeers();
+      }
       this.emitSnapshot();
       return false;
     }
@@ -526,7 +540,30 @@ export class MobileLiveVoiceClient {
       }
     }
 
+    const triggerIceRestart = () => {
+      const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
+      const attempts = entry.iceRestartAttempts || 0;
+      if (!shouldInitiate || entry.restartingIce || attempts >= 3) return;
+      entry.restartingIce = true;
+      entry.iceRestartAttempts = attempts + 1;
+      const delayMs = 1500 * Math.pow(2, attempts);
+      if (entry.iceRestartTimer) clearTimeout(entry.iceRestartTimer);
+      entry.iceRestartTimer = setTimeout(() => {
+        entry.iceRestartTimer = null;
+        if (this.destroyed || this.peers.get(remoteSocketId) !== entry) {
+          entry.restartingIce = false;
+          return;
+        }
+        this.createOfferForPeer(remoteSocketId, { iceRestart: true })
+          .catch(() => {})
+          .finally(() => {
+            entry.restartingIce = false;
+          });
+      }, delayMs);
+    };
+
     pc.addEventListener('icecandidate', (evt) => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
       if (evt?.candidate && this.socket && this.roomId) {
         const candidateObj =
           typeof evt.candidate.toJSON === 'function' ? evt.candidate.toJSON() : evt.candidate;
@@ -539,6 +576,7 @@ export class MobileLiveVoiceClient {
     });
 
     pc.addEventListener('track', (evt) => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
       const track = evt?.track;
       if (track) {
         track.enabled = !(this.deafened || this.locallyMutedPeers.has(remoteSocketId));
@@ -550,26 +588,34 @@ export class MobileLiveVoiceClient {
     });
 
     pc.addEventListener('connectionstatechange', () => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
       entry.connState = pc.connectionState || 'connecting';
-      if (pc.connectionState === 'failed') {
-        const shouldInitiate = !this.selfSocketId || String(this.selfSocketId) < String(remoteSocketId);
-        if (shouldInitiate && !entry.restartingIce) {
-          entry.restartingIce = true;
-          this.createOfferForPeer(remoteSocketId, { iceRestart: true })
-            .catch(() => {})
-            .finally(() => {
-              entry.restartingIce = false;
-            });
+      if (pc.connectionState === 'connected') {
+        entry.iceRestartAttempts = 0;
+        if (entry.iceRestartTimer) {
+          clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
         }
+        setNativeAudioRoute(true, this.speakerOn);
+      } else if (pc.connectionState === 'failed') {
+        triggerIceRestart();
       }
       this.emitSnapshot();
     });
 
     pc.addEventListener('iceconnectionstatechange', () => {
+      if (this.destroyed || this.peers.get(remoteSocketId) !== entry) return;
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         entry.connState = 'connected';
+        entry.iceRestartAttempts = 0;
+        if (entry.iceRestartTimer) {
+          clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
+        setNativeAudioRoute(true, this.speakerOn);
       } else if (pc.iceConnectionState === 'failed') {
         entry.connState = 'failed';
+        triggerIceRestart();
       }
       this.emitSnapshot();
     });

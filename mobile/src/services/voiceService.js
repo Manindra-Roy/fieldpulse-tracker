@@ -1,10 +1,25 @@
 import { Audio } from 'expo-av';
+import * as FileSystem from 'expo-file-system';
 import { apiRequest } from './api';
 
 let activeSound = null;
 let activePlaybackId = null;
 let activeStatusCallback = null;
 let playbackToken = 0;
+let activeRecordingInstance = null;
+
+export function isMobileVoiceRecording() {
+  return Boolean(activeRecordingInstance);
+}
+
+export async function cleanupVoiceTempFile(uri) {
+  if (!uri || typeof uri !== 'string') return;
+  try {
+    await FileSystem.deleteAsync(uri, { idempotent: true });
+  } catch {
+    // ignore cleanup failures
+  }
+}
 
 export function formatVoiceDuration(sec) {
   const total = Math.max(0, Math.round(Number(sec) || 0));
@@ -159,12 +174,14 @@ export async function startMobileVoiceRecording() {
   });
 
   const recording = new Audio.Recording();
+  activeRecordingInstance = recording;
   let startedAt = Date.now();
   try {
     await recording.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
     startedAt = Date.now();
     await recording.startAsync();
   } catch (err) {
+    if (activeRecordingInstance === recording) activeRecordingInstance = null;
     await recording.stopAndUnloadAsync().catch(() => {});
     await Audio.setAudioModeAsync({
       allowsRecordingIOS: false,
@@ -181,6 +198,7 @@ export async function startMobileVoiceRecording() {
     async stop() {
       if (finished) return null;
       finished = true;
+      if (activeRecordingInstance === recording) activeRecordingInstance = null;
       try {
         await recording.stopAndUnloadAsync();
         const uri = recording.getURI();
@@ -201,10 +219,16 @@ export async function startMobileVoiceRecording() {
     async cancel() {
       if (finished) return;
       finished = true;
+      if (activeRecordingInstance === recording) activeRecordingInstance = null;
+      let uriToDelete = null;
       try {
         await recording.stopAndUnloadAsync();
+        uriToDelete = recording.getURI();
       } catch {
         // ignore
+      }
+      if (uriToDelete) {
+        cleanupVoiceTempFile(uriToDelete);
       }
       await Audio.setAudioModeAsync({
         allowsRecordingIOS: false,

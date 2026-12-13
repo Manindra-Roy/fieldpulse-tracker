@@ -7,7 +7,7 @@ const DispatchedPin = require('../models/DispatchedPin');
 const { authenticate, authorize } = require('../middleware/auth');
 const { telemetryEngine } = require('../services/telemetryEngine');
 const { isUserOnline, getUserOnlineLastSeen } = require('../sockets/socketHandler');
-const { getISTDateString } = require('../utils/istDate');
+const { getISTDateString, isValidCalendarDateString } = require('../utils/istDate');
 
 const router = express.Router();
 
@@ -62,10 +62,13 @@ router.get('/live', authenticate, authorize('admin', 'guider'), async (req, res,
       } else {
         agentFilter.role = { $in: ['agent', 'guider'] };
       }
-      if (
-        typeof req.query.guiderId === 'string' &&
-        mongoose.Types.ObjectId.isValid(req.query.guiderId)
-      ) {
+      if (req.query.guiderId !== undefined && req.query.guiderId !== '') {
+        if (
+          typeof req.query.guiderId !== 'string' ||
+          !mongoose.Types.ObjectId.isValid(req.query.guiderId)
+        ) {
+          return res.status(400).json({ error: 'Invalid guiderId filter' });
+        }
         agentFilter.guiderId = req.query.guiderId;
       }
     }
@@ -137,11 +140,14 @@ router.get('/live', authenticate, authorize('admin', 'guider'), async (req, res,
       };
     });
 
-    return res.json({
+    const responseBody = {
       date: todayIST,
       agents: combined,
-      stats: telemetryEngine.getStats(),
-    });
+    };
+    if (req.user.role === 'admin') {
+      responseBody.stats = telemetryEngine.getStats();
+    }
+    return res.json(responseBody);
   } catch (err) {
     return next(err);
   }
@@ -158,7 +164,12 @@ router.get(
       if (!mongoose.Types.ObjectId.isValid(agentId)) {
         return res.status(400).json({ error: 'Invalid agentId' });
       }
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '')
+      if (req.query.date !== undefined && req.query.date !== '') {
+        if (typeof req.query.date !== 'string' || !isValidCalendarDateString(req.query.date)) {
+          return res.status(400).json({ error: 'Invalid date parameter; expected YYYY-MM-DD' });
+        }
+      }
+      const date = isValidCalendarDateString(req.query.date)
         ? req.query.date
         : getISTDateString();
 
@@ -184,6 +195,7 @@ router.get(
         LocationLog.find({ agentId, date })
           .select('lat lng accuracy speed heading battery recordedAt')
           .sort({ recordedAt: 1 })
+          .limit(10000)
           .lean(),
         DailySummary.findOne({ agentId, date }).lean(),
         DispatchedPin.find({ agentId, date })
