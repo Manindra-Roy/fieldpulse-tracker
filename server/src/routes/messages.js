@@ -83,7 +83,7 @@ router.get('/threads', authenticate, async (req, res, next) => {
 
     const peerIds = threadsRaw.map((t) => t.peerId);
     const peers = await User.find({ _id: { $in: peerIds } })
-      .select('name email role phone employeeCode')
+      .select('name email role phone employeeCode avatarUrl isActive')
       .lean();
     const peerLookup = new Map(peers.map((p) => [p._id.toString(), p]));
 
@@ -265,6 +265,7 @@ router.post('/', authenticate, async (req, res, next) => {
             type: 'CHAT_MESSAGE',
             senderId: req.user.id,
             senderName: req.user.name,
+            senderRole: req.user.role,
           },
         })
       );
@@ -362,6 +363,7 @@ router.post('/voice', authenticate, uploadVoice.single('audio'), async (req, res
         type: 'VOICE_MESSAGE',
         senderId: req.user.id,
         senderName: req.user.name,
+        senderRole: req.user.role,
       };
       if (created.audioUrl && created.audioUrl.startsWith('https://')) {
         fcmData.audioUrl = created.audioUrl;
@@ -464,6 +466,7 @@ router.post(
         type: 'VOICE_BROADCAST',
         senderId: req.user.id,
         senderName: req.user.name,
+        senderRole: req.user.role,
       };
       if (uploaded.url && uploaded.url.startsWith('https://')) {
         broadcastFcmData.audioUrl = uploaded.url;

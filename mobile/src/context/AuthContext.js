@@ -257,6 +257,8 @@ export function AuthProvider({ children }) {
         presentLocalAlert(`Message from ${msg.senderName || 'Operations'}`, msg.text, {
           type: 'CHAT_MESSAGE',
           senderId: msg.senderId,
+          senderName: msg.senderName || '',
+          senderRole: msg.senderRole || '',
         });
       }
     };
@@ -281,6 +283,8 @@ export function AuthProvider({ children }) {
       presentLocalAlert(title, clip.text || 'Live voice message received', {
         type: clip.isBroadcast ? 'VOICE_BROADCAST' : 'VOICE_MESSAGE',
         senderId: clip.senderId,
+        senderName: clip.senderName || '',
+        senderRole: clip.senderRole || '',
       });
 
       const liveVoiceActive = Boolean(isLiveVoiceActiveCheckRef.current?.());

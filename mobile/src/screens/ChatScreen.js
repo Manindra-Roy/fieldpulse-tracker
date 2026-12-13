@@ -34,6 +34,38 @@ import { COLORS, RADIUS, getInitials } from '../theme/tokens';
 
 const WAVE_HEIGHTS = [7, 13, 18, 11, 20, 15, 9, 19, 14, 17, 10, 16, 12, 18, 11, 8];
 
+function resolveRoutePeer(params, user, knownPeers, isGuider) {
+  const targetId = typeof params?.peerId === 'string' ? params.peerId.trim() : '';
+  if (!targetId || targetId === user?.id) return null;
+
+  const known = knownPeers.find((p) => p?.id === targetId);
+  if (known) return known;
+
+  let role;
+  if (!isGuider && (targetId === user?.guider?.id || targetId === user?.guiderId)) {
+    role = 'guider';
+  } else if (targetId === user?.adminContact?.id) {
+    role = 'admin';
+  } else if (
+    params?.peerRole === 'admin' ||
+    params?.peerRole === 'guider' ||
+    params?.peerRole === 'agent'
+  ) {
+    role = params.peerRole;
+  } else {
+    role = !isGuider ? 'admin' : 'agent';
+  }
+
+  const name =
+    typeof params?.peerName === 'string' && params.peerName.trim()
+      ? params.peerName.trim()
+      : role === 'admin'
+        ? user?.adminContact?.name || 'Operations Admin'
+        : user?.guider?.name || 'Your Guider';
+
+  return { id: targetId, name, avatarUrl: '', role };
+}
+
 export default function ChatScreen({ route }) {
   const {
     user,
@@ -46,7 +78,10 @@ export default function ChatScreen({ route }) {
   const insets = useSafeAreaInsets();
   const topInset = Math.max(insets.top, 24);
   const bottomDockClearance = Math.max(insets.bottom, 10) + 74;
-  const [commMode, setCommMode] = useState('chat'); // 'chat' | 'voice'
+  const isGuider = user?.role === 'guider';
+  const [commMode, setCommMode] = useState(() =>
+    route?.params?.tab === 'voice' && !route?.params?.peerId ? 'voice' : 'chat'
+  ); // 'chat' | 'voice'
   const [keyboardOpen, setKeyboardOpen] = useState(false);
 
   useEffect(() => {
@@ -58,17 +93,14 @@ export default function ChatScreen({ route }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (route?.params?.tab === 'voice') {
-      setCommMode('voice');
-    } else if (route?.params?.tab === 'chat') {
-      setCommMode('chat');
-    }
-  }, [route?.params?.tab, route?.params?.ts]);
-
-  const isGuider = user?.role === 'guider';
   const [guiderPeers, setGuiderPeers] = useState([]);
-  const [selectedPeer, setSelectedPeer] = useState(null);
+  const [extraAdminPeers, setExtraAdminPeers] = useState([]);
+  const [selectedPeer, setSelectedPeer] = useState(() => {
+    const initialKnown = [];
+    if (!isGuider && user?.guider?.id) initialKnown.push({ ...user.guider, role: 'guider' });
+    if (user?.adminContact?.id) initialKnown.push({ ...user.adminContact, role: 'admin' });
+    return resolveRoutePeer(route?.params, user, initialKnown, isGuider);
+  });
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
@@ -89,6 +121,10 @@ export default function ChatScreen({ route }) {
   const commModeRef = useRef(commMode);
   const loadReqIdRef = useRef(0);
   const activePeerIdRef = useRef(null);
+  const appliedRouteTsRef = useRef(route?.params?.ts || null);
+  const pendingRoutePeerRef = useRef(null);
+  const agentPeersRef = useRef([]);
+  const guiderPeersRef = useRef([]);
   const isStartingVoiceRef = useRef(false);
   const isSendingVoiceRef = useRef(false);
   const talkingPeerRef = useRef(null);
@@ -98,8 +134,25 @@ export default function ChatScreen({ route }) {
   const agentPeers = [];
   if (!isGuider) {
     if (user?.guider?.id) agentPeers.push({ ...user.guider, role: 'guider' });
-    if (user?.adminContact?.id) agentPeers.push({ ...user.adminContact, role: 'admin' });
+    if (user?.adminContact?.id && !agentPeers.some((p) => p.id === user.adminContact.id)) {
+      agentPeers.push({ ...user.adminContact, role: 'admin' });
+    }
+    for (const extra of extraAdminPeers) {
+      if (extra?.id && extra.id !== user?.id && !agentPeers.some((p) => p.id === extra.id)) {
+        agentPeers.push(extra);
+      }
+    }
+    if (
+      selectedPeer?.id &&
+      selectedPeer.id !== user?.id &&
+      !agentPeers.some((p) => p.id === selectedPeer.id)
+    ) {
+      agentPeers.push(selectedPeer);
+    }
   }
+  agentPeersRef.current = agentPeers;
+  guiderPeersRef.current = guiderPeers;
+
   const defaultContact = isGuider ? user?.adminContact : user?.guider || user?.adminContact;
   const agentSelected = !isGuider
     ? agentPeers.find((p) => p.id === selectedPeer?.id) || null
@@ -115,6 +168,52 @@ export default function ChatScreen({ route }) {
       ? 'admin'
       : 'guider');
   activePeerIdRef.current = guiderId;
+  if (pendingRoutePeerRef.current && guiderId === pendingRoutePeerRef.current) {
+    pendingRoutePeerRef.current = null;
+  }
+
+  useEffect(() => {
+    const routeTs = route?.params?.ts || null;
+    const isNewRouteParams = routeTs !== appliedRouteTsRef.current;
+    if (isNewRouteParams) {
+      if (route?.params?.tab === 'voice') {
+        setCommMode('voice');
+      } else if (route?.params?.tab === 'chat') {
+        setCommMode('chat');
+      }
+    }
+
+    const targetPeer = resolveRoutePeer(
+      route?.params,
+      user,
+      isGuider ? guiderPeersRef.current : agentPeersRef.current,
+      isGuider
+    );
+    if (targetPeer && isNewRouteParams) {
+      setCommMode('chat');
+      if (targetPeer.id !== activePeerIdRef.current) {
+        pendingRoutePeerRef.current = targetPeer.id;
+      }
+      setSelectedPeer(targetPeer);
+      if (!isGuider && targetPeer.role === 'admin' && targetPeer.id !== user?.adminContact?.id) {
+        setExtraAdminPeers((prev) =>
+          prev.some((p) => p.id === targetPeer.id) ? prev : [...prev, targetPeer]
+        );
+      }
+    }
+    appliedRouteTsRef.current = routeTs;
+  }, [
+    route?.params?.tab,
+    route?.params?.peerId,
+    route?.params?.peerName,
+    route?.params?.peerRole,
+    route?.params?.ts,
+    user?.id,
+    user?.guiderId,
+    user?.guider,
+    user?.adminContact,
+    isGuider,
+  ]);
 
   // For Guiders on mobile, load Admin contact + assigned team agents so they can chat with anyone on their line
   const loadGuiderContacts = useCallback(async () => {
@@ -150,12 +249,54 @@ export default function ChatScreen({ route }) {
       }
       if (isMountedRef.current) {
         setGuiderPeers(list);
-        setSelectedPeer((cur) => cur || list[0] || null);
+        setSelectedPeer((cur) => (cur ? list.find((p) => p.id === cur.id) || cur : list[0] || null));
       }
     } catch {
       // ignore
     }
   }, [isGuider, user?.adminContact, user?.id]);
+
+  // For Agents, load any additional active Admin DM threads (supports multi-admin setups)
+  const loadAgentAdminPeers = useCallback(async () => {
+    if (isGuider) return;
+    try {
+      const threadsRes = await apiRequest('/api/messages/threads').catch(() => ({ threads: [] }));
+      const admins = [];
+      for (const t of threadsRes?.threads || []) {
+        if (
+          t?.peerId &&
+          t.peer?.role === 'admin' &&
+          t.peer?.isActive !== false &&
+          t.peerId !== user?.adminContact?.id &&
+          !admins.some((x) => x.id === t.peerId)
+        ) {
+          admins.push({
+            id: t.peerId,
+            name: t.peer.name || 'Operations Admin',
+            avatarUrl: t.peer.avatarUrl || '',
+            role: 'admin',
+          });
+        }
+      }
+      if (isMountedRef.current) {
+        setExtraAdminPeers((prev) => {
+          const merged = [...admins];
+          for (const existing of prev) {
+            if (
+              existing?.id &&
+              existing.id !== user?.adminContact?.id &&
+              !merged.some((x) => x.id === existing.id)
+            ) {
+              merged.push(existing);
+            }
+          }
+          return merged;
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }, [isGuider, user?.adminContact?.id]);
 
   const loadMessages = useCallback(async () => {
     if (!guiderId) return;
@@ -196,7 +337,18 @@ export default function ChatScreen({ route }) {
     useCallback(() => {
       isFocusedRef.current = true;
       loadGuiderContacts();
-      loadMessages();
+      loadAgentAdminPeers();
+      const pendingPeerId =
+        pendingRoutePeerRef.current ||
+        (route?.params?.ts &&
+        route.params.ts !== appliedRouteTsRef.current &&
+        typeof route?.params?.peerId === 'string' &&
+        route.params.peerId.trim()
+          ? route.params.peerId.trim()
+          : null);
+      if (!pendingPeerId || pendingPeerId === guiderId) {
+        loadMessages();
+      }
       return () => {
         isFocusedRef.current = false;
         // Cancel any active voice recording if user leaves the Radio tab
@@ -213,7 +365,14 @@ export default function ChatScreen({ route }) {
         setRecording(false);
         setElapsedSec(0);
       };
-    }, [loadGuiderContacts, loadMessages])
+    }, [
+      loadGuiderContacts,
+      loadAgentAdminPeers,
+      loadMessages,
+      route?.params?.peerId,
+      route?.params?.ts,
+      guiderId,
+    ])
   );
 
   useEffect(() => {
@@ -574,27 +733,31 @@ export default function ChatScreen({ route }) {
       </View>
 
       {(isGuider ? guiderPeers : agentPeers).length > 1 && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.peerBar}
-          contentContainerStyle={styles.peerBarContent}
-        >
-          {(isGuider ? guiderPeers : agentPeers).map((peer) => {
-            const active = peer.id === guiderId;
-            return (
-              <TouchableOpacity
-                key={peer.id}
-                style={[styles.peerChip, active && styles.peerChipActive]}
-                onPress={() => setSelectedPeer(peer)}
-              >
-                <Text style={[styles.peerChipText, active && styles.peerChipTextActive]}>
-                  {peer.role === 'admin' ? `${peer.name} (Admin)` : peer.name}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </ScrollView>
+        <View style={styles.peerBar}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.peerBarContent}
+          >
+            {(isGuider ? guiderPeers : agentPeers).map((peer) => {
+              const active = peer.id === guiderId;
+              return (
+                <TouchableOpacity
+                  key={peer.id}
+                  style={[styles.peerChip, active && styles.peerChipActive]}
+                  onPress={() => setSelectedPeer(peer)}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.peerChipText, active && styles.peerChipTextActive]}
+                  >
+                    {peer.role === 'admin' ? `${peer.name} (Admin)` : peer.name}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+        </View>
       )}
 
       {activeSpeaker && (
@@ -982,7 +1145,10 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 16, fontWeight: '700', color: COLORS.ink },
   emptySub: { marginTop: 6, fontSize: 13, color: COLORS.inkMuted, textAlign: 'center' },
   peerBar: {
+    flexShrink: 0,
     flexGrow: 0,
+    minHeight: 48,
+    justifyContent: 'center',
     backgroundColor: COLORS.surface,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.border,
@@ -992,20 +1158,30 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     gap: 8,
     flexDirection: 'row',
+    alignItems: 'center',
   },
   peerChip: {
+    minHeight: 32,
+    justifyContent: 'center',
+    alignItems: 'center',
     borderRadius: RADIUS.pill,
     borderWidth: 1,
     borderColor: COLORS.borderStrong,
     backgroundColor: COLORS.canvas,
-    paddingHorizontal: 11,
-    paddingVertical: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
   },
   peerChipActive: {
     backgroundColor: COLORS.chrome,
     borderColor: COLORS.chrome,
   },
-  peerChipText: { fontSize: 11, fontWeight: '600', color: COLORS.inkSecondary },
+  peerChipText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    color: COLORS.inkSecondary,
+    includeFontPadding: false,
+  },
   peerChipTextActive: { color: COLORS.white, fontWeight: '700' },
   modeHeader: {
     backgroundColor: COLORS.canvas,

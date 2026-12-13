@@ -134,7 +134,9 @@ function RootNavigator({ fontsReady }) {
     }
     if (id) handledNotifIdRef.current = id;
     pendingNotifRef.current = null;
-    const data = response?.notification?.request?.content?.data || {};
+    const remoteData = response?.notification?.request?.trigger?.remoteMessage?.data || {};
+    const contentData = response?.notification?.request?.content?.data || {};
+    const data = { ...remoteData, ...contentData };
     if (data.type === 'PIN_DISPATCHED' || data.type === 'PIN_CANCELLED' || data.pinId) {
       navigationRef.navigate('Pins');
     } else if (
@@ -142,7 +144,19 @@ function RootNavigator({ fontsReady }) {
       data.type === 'VOICE_MESSAGE' ||
       data.type === 'VOICE_BROADCAST'
     ) {
-      navigationRef.navigate('Chat', { tab: 'chat', ts: Date.now() });
+      const peerId =
+        typeof data.senderId === 'string' && data.senderId.trim() ? data.senderId.trim() : null;
+      const peerName =
+        typeof data.senderName === 'string' && data.senderName.trim() ? data.senderName.trim() : null;
+      const peerRole =
+        typeof data.senderRole === 'string' && data.senderRole.trim() ? data.senderRole.trim() : null;
+      navigationRef.navigate('Chat', {
+        tab: 'chat',
+        peerId,
+        peerName,
+        peerRole,
+        ts: Date.now(),
+      });
     }
   }, []);
 
