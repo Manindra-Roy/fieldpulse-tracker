@@ -407,19 +407,28 @@ function getLocalApkSizeBytes() {
   return null;
 }
 
+const DEFAULT_APK_VERSION_CODE = 24;
+const DEFAULT_APK_SIZE_BYTES = 44485266;
+const DEFAULT_APK_SHA256 = '2e89f06d51a8aad548d47f86d5a51bffded51c38c2c201e618d6cca4b2d66cdd';
+const DEFAULT_HIGHLIGHTS = [
+  'Smart in-app updater with live download progress & SHA-256 integrity check',
+  'Improved GPS anti-drift tracking, OSRM fallback & shift sync reliability',
+  'Enhanced Team Radio voice quality & background location privacy disclosure',
+];
+
 function buildAppVersionPayload() {
   const publicUrl = (process.env.PUBLIC_URL || 'https://track.jgmindustries.in').replace(/\/+$/, '');
-  const latestVersion = (process.env.LATEST_APP_VERSION || '1.9.8').trim();
+  const latestVersion = (process.env.LATEST_APP_VERSION || '2.0.0').trim();
   const parsedLatestCode = Number(process.env.LATEST_APP_VERSION_CODE);
   const latestVersionCode =
-    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 23;
+    Number.isFinite(parsedLatestCode) && parsedLatestCode > 0 ? Math.floor(parsedLatestCode) : 24;
   const parsedMinCode = Number(process.env.MIN_APP_VERSION_CODE);
   const minVersionCode =
     Number.isFinite(parsedMinCode) && parsedMinCode >= 0 ? Math.floor(parsedMinCode) : 0;
-  const releaseNotes = (
-    process.env.APP_UPDATE_NOTES ||
-    'Tapping Admin or Guider notifications now opens that exact conversation thread in Team Radio, plus contact switcher polish.'
-  ).trim();
+  const customReleaseNotes = (process.env.APP_UPDATE_NOTES || '').trim();
+  const releaseNotes =
+    customReleaseNotes ||
+    'Final Launch v2.0.0: Smart in-app updater with live progress & SHA-256 verification, enhanced GPS & voice reliability, and Play Store privacy compliance.';
 
   const rawPriority = (process.env.APP_UPDATE_PRIORITY || '').trim().toLowerCase();
   const priority = ['optional', 'recommended', 'mandatory'].includes(rawPriority)
@@ -436,7 +445,11 @@ function buildAppVersionPayload() {
         .filter(Boolean)
     : [];
   const highlights =
-    parsedHighlights.length > 0 ? parsedHighlights : releaseNotes ? [releaseNotes] : [];
+    parsedHighlights.length > 0
+      ? parsedHighlights
+      : customReleaseNotes
+        ? [releaseNotes]
+        : DEFAULT_HIGHLIGHTS;
 
   const releaseDate = (process.env.APP_RELEASE_DATE || '').trim() || null;
 
@@ -444,10 +457,17 @@ function buildAppVersionPayload() {
   const apkSizeBytes =
     Number.isFinite(parsedApkSize) && parsedApkSize > 0
       ? Math.floor(parsedApkSize)
-      : getLocalApkSizeBytes();
+      : getLocalApkSizeBytes() ||
+        (latestVersionCode === DEFAULT_APK_VERSION_CODE ? DEFAULT_APK_SIZE_BYTES : null);
 
   const rawSha = (process.env.APP_APK_SHA256 || '').trim().toLowerCase();
-  const apkSha256 = /^[a-f0-9]{64}$/.test(rawSha) ? rawSha : null;
+  const apkSha256 = rawSha
+    ? /^[a-f0-9]{64}$/.test(rawSha)
+      ? rawSha
+      : null
+    : latestVersionCode === DEFAULT_APK_VERSION_CODE
+      ? DEFAULT_APK_SHA256
+      : null;
 
   const parsedRollout = Number(process.env.APP_UPDATE_ROLLOUT_PERCENT);
   const rolloutPercent =

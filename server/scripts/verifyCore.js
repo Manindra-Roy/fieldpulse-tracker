@@ -1111,12 +1111,22 @@ async function runTests() {
 
     const defaultVersion = buildAppVersionPayload();
     assert.strictEqual(defaultVersion.platform, 'android');
-    assert.strictEqual(defaultVersion.latestVersion, '1.9.8');
-    assert.strictEqual(defaultVersion.latestVersionCode, 23);
+    assert.strictEqual(defaultVersion.latestVersion, '2.0.0');
+    assert.strictEqual(defaultVersion.latestVersionCode, 24);
+    assert.strictEqual(defaultVersion.apkSizeBytes, 44485266);
+    assert.strictEqual(
+      defaultVersion.apkSha256,
+      '2e89f06d51a8aad548d47f86d5a51bffded51c38c2c201e618d6cca4b2d66cdd'
+    );
     assert.strictEqual(defaultVersion.rolloutPercent, 100);
     assert.ok(['optional', 'recommended', 'mandatory'].includes(defaultVersion.priority));
     assert.ok(Array.isArray(defaultVersion.highlights) && defaultVersion.highlights.length > 0);
     assert.ok(typeof defaultVersion.playStoreUrl === 'string' && defaultVersion.playStoreUrl.includes('in.jgmindustries.fieldforce'));
+
+    process.env.LATEST_APP_VERSION_CODE = '25';
+    const nextVersionNoSha = buildAppVersionPayload();
+    assert.strictEqual(nextVersionNoSha.apkSha256, null);
+    delete process.env.LATEST_APP_VERSION_CODE;
 
     process.env.APP_UPDATE_PRIORITY = 'mandatory';
     process.env.APP_UPDATE_HIGHLIGHTS = 'Faster GPS sync|Improved security';
@@ -1169,8 +1179,8 @@ async function runTests() {
     const apiVersionRes = await fetchLocal('/api/app/version');
     assert.strictEqual(apiVersionRes.status, 200);
     const parsedVersion = JSON.parse(apiVersionRes.body);
-    assert.strictEqual(parsedVersion.latestVersion, '1.9.8');
-    assert.strictEqual(parsedVersion.latestVersionCode, 23);
+    assert.strictEqual(parsedVersion.latestVersion, '2.0.0');
+    assert.strictEqual(parsedVersion.latestVersionCode, 24);
   } finally {
     await new Promise((resolve) => testServer.close(resolve));
   }
