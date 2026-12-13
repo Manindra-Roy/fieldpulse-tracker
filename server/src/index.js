@@ -599,7 +599,7 @@ function escapeHtmlText(str) {
 }
 
 function getPrivacyContactEmail() {
-  return escapeHtmlText((process.env.PRIVACY_CONTACT_EMAIL || 'support@jgmindustries.in').trim());
+  return escapeHtmlText((process.env.PRIVACY_CONTACT_EMAIL || 'jgmindustriesofficial@gmail.com').trim());
 }
 
 // Public Google Play Store Compliance Pages (/privacy and /account-deletion)

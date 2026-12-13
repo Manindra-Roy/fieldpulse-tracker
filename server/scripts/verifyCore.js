@@ -1162,18 +1162,22 @@ async function runTests() {
       });
       req.on('error', reject);
     });
+  const prevPrivacyContactEmail = process.env.PRIVACY_CONTACT_EMAIL;
+  delete process.env.PRIVACY_CONTACT_EMAIL;
   try {
     const privacyRes = await fetchLocal('/privacy');
     assert.strictEqual(privacyRes.status, 200);
     assert.ok(String(privacyRes.headers['content-type'] || '').includes('text/html'));
     assert.ok(privacyRes.body.toLowerCase().includes('background'));
     assert.ok(privacyRes.body.includes('60'));
+    assert.ok(privacyRes.body.includes('mailto:jgmindustriesofficial@gmail.com'));
     assert.ok(!privacyRes.body.toLowerCase().includes('<script'));
 
     const deletionRes = await fetchLocal('/account-deletion');
     assert.strictEqual(deletionRes.status, 200);
     assert.ok(String(deletionRes.headers['content-type'] || '').includes('text/html'));
     assert.ok(deletionRes.body.toLowerCase().includes('deletion'));
+    assert.ok(deletionRes.body.includes('mailto:jgmindustriesofficial@gmail.com'));
     assert.ok(!deletionRes.body.toLowerCase().includes('<script'));
 
     const apiVersionRes = await fetchLocal('/api/app/version');
@@ -1182,6 +1186,11 @@ async function runTests() {
     assert.strictEqual(parsedVersion.latestVersion, '2.0.0');
     assert.strictEqual(parsedVersion.latestVersionCode, 24);
   } finally {
+    if (prevPrivacyContactEmail === undefined) {
+      delete process.env.PRIVACY_CONTACT_EMAIL;
+    } else {
+      process.env.PRIVACY_CONTACT_EMAIL = prevPrivacyContactEmail;
+    }
     await new Promise((resolve) => testServer.close(resolve));
   }
   console.log('[PASS] 35. Public Play Store /privacy, /account-deletion & /api/app/version routes');
